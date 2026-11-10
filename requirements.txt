@@ -1,0 +1,4 @@
+# PBS dependencies (Python 3.12)
+numpy==2.5.4
+sympy==1.14.0
+taichi==1.7.4
