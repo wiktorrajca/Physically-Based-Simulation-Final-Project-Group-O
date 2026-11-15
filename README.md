@@ -193,6 +193,58 @@ The public contract is defined in [canopy/base.py](canopy/base.py):
 The interface intentionally does not impose a common internal energy or solver.
 See [canopy/reference.py](canopy/reference.py) for a working, minimal example.
 
+### Discrete shells baseline
+
+[ShellCanopy](canopy/shell.py) sums the lecture's edge-length, triangle-area,
+and signed dihedral-angle energies. It measures rest lengths, areas, and angles
+on the undeformed mesh. Only interior edges contribute bending energy.
+
+```sh
+python run_test.py --implementation canopy.shell:ShellCanopy --scene open
+python run_test.py --implementation canopy.shell:ShellCanopy --scene bundled --headless --csv results/shell-bundled.csv
+```
+
+The solver uses analytic forces and semi-implicit Euler integration with a
+maximum internal substep of 1/2880 s (12 substeps per default runner step).
+The constructor defaults for `k_length`, `k_area`, and `k_bend` are 150 N/m,
+100 N/m, and 0.005 J, respectively. They are provisional settings for the
+benchmark. Stiffer cloth or finer meshes can require smaller substeps. To test a
+smaller substep from the command line, set `--dt` below the default substep cap.
+The bundled scene can develop self-intersections because the solver currently
+has no self-contact.
+
+To test a folded start with the same 0.5 m by 0.5 m pin layout as the
+original bundle, use these matching rest and initial meshes:
+
+```sh
+python run_test.py --implementation canopy.shell:ShellCanopy --scene bundled \
+    --mesh meshes/SqSheet-fold-rest.obj --initial-mesh meshes/SqSheet-folded.obj
+```
+
+Four triangular corner panels fold 120° inward along the edges of a central
+diamond, with the canopy above the four pins at Y = 1.5 m.
+The matching rest mesh uses the same flat square and vertex IDs as
+`SqSheet.obj`, with 20 cell diagonals flipped to place creases on triangle
+edges. Each panel rotates rigidly, preserving edge lengths and triangle
+areas to file precision. The pose starts with bending energy and effectively
+zero length or area energy. The folds bring the pins closer in both axes.
+Use the standard `bundled` command above for the original compression stress test.
+
+For a tighter starting pack, use the separate Miura pleat meshes:
+
+```sh
+python run_test.py --implementation canopy.shell:ShellCanopy --scene bundled \
+    --mesh meshes/compact-pleat-rest.obj --initial-mesh meshes/compact-pleat-start.obj
+```
+
+The fold packs roughly 4 m² of fabric above four pins at Y = 1.5 m. The pins
+form an 8 cm by 8 cm square. The folded mesh spans about 33 cm by 8 cm
+horizontally and rises 25 cm above the pins. The rest mesh has slightly
+staggered rows to allow folding in both directions while preserving edge
+lengths and triangle areas. With the pins fixed, the loose fabric can
+billow outward. Self-contact and suspension lines would be needed to assess
+realistic deployment from this tightly packed pose.
+
 ### Repeatable runs and measurements
 
 ```sh
