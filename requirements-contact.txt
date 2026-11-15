@@ -1,0 +1,2 @@
+# Optional continuous collision detection for ContactShellCanopy.
+ipctk==1.6.1

@@ -138,5 +138,8 @@ class ShellCanopy(Canopy):
             total = external + self.internal_forces(self.positions)
             self.velocities += h * self.inverse_masses[:, None] * total
             self.velocities *= damping
-            self.positions += h * self.velocities
+            self._advance(h)
             self.enforce_pins()
+
+    def _advance(self, dt):
+        self.positions += dt * self.velocities

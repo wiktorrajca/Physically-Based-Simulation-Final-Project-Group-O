@@ -245,6 +245,35 @@ lengths and triangle areas. With the pins fixed, the loose fabric can
 billow outward. Self-contact and suspension lines would be needed to assess
 realistic deployment from this tightly packed pose.
 
+### Discrete shells with self-contact
+
+Install the optional [IPC Toolkit](https://github.com/ipc-sim/ipc-toolkit)
+dependency, then select the contact-enabled shell implementation:
+
+```sh
+python -m pip install -r requirements-contact.txt
+python run_test.py --implementation canopy.shell_contact:ContactShellCanopy --scene bundled \
+    --mesh meshes/compact-pleat-rest.obj --initial-mesh meshes/compact-pleat-start.obj
+```
+
+Use `--headless --seconds 5 --csv results/compact-contact.csv` for a recorded
+run. `canopy.shell:ShellCanopy` selects the baseline for comparison on the
+same inputs.
+
+After the elastic and aerodynamic velocity update, the contact solver projects
+approaching cloth layers apart using frictionless normal impulses. It then uses
+swept vertex–face and edge–edge checks to limit the proposed displacement,
+with a static intersection and separation check before accepting the pose.
+When all primitive pairs start farther apart than they can travel during the
+substep, the solver takes the full step directly. For nearby layers it reuses
+the initial broad-phase candidates when they cover the corrected motion.
+Fixed pins retain zero inverse mass throughout. The default contact clearance
+parameter is 0.05 mm, with the velocity solve aiming for a 0.2 mm gap and a
+smaller safety distance for continuous checks. Start from a separated mesh.
+The fallback can cut motion for the whole mesh in a substep, which introduces
+damping. Contact also adds substantial compute time in dense folds. The solver
+models contact without friction.
+
 ### Repeatable runs and measurements
 
 ```sh
