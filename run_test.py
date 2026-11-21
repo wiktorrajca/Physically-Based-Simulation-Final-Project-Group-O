@@ -9,6 +9,7 @@ from time import perf_counter
 
 from canopy import Canopy, Wind, make_scene
 from canopy.metrics import measure
+from canopy.playback import Playback, TrajectoryCapture
 
 
 def scene_from_args(args, name=None, wind=None):
@@ -63,6 +64,9 @@ class Recorder:
 def run_headless(canopy, args, recorder):
     elapsed = 0.
     row = recorder.record(canopy, elapsed)
+    capture = TrajectoryCapture() if args.record_trajectory else None
+    if capture:
+        capture.sample(canopy)
     steps = 0
     while canopy.time < args.seconds-1e-12:
         start = perf_counter()
@@ -71,6 +75,10 @@ def run_headless(canopy, args, recorder):
         steps += 1
         if steps % args.sample_every == 0 or canopy.time >= args.seconds-1e-12:
             row = recorder.record(canopy, elapsed)
+        if capture and (steps % args.steps_per_frame == 0 or canopy.time >= args.seconds-1e-12):
+            capture.sample(canopy)
+    if capture:
+        capture.save(args.record_trajectory, canopy.scene, args.implementation)
     print(json.dumps(row, indent=2))
 
 
@@ -99,6 +107,8 @@ def run_viewer(canopy, cls, args, recorder):
         grid_points.extend([[x, 0, -2.5], [x, 0, 2.5], [-2.5, 0, x], [2.5, 0, x]])
     grid.from_numpy(np.array(grid_points, dtype=np.float32))
     paused, wireframe = False, False
+    playback = isinstance(canopy, Playback)
+    playback_started = None
     elapsed, steps, frame = 0., 0, 0
     row = recorder.record(canopy, elapsed)
     try:
@@ -110,30 +120,41 @@ def run_viewer(canopy, cls, args, recorder):
                     window.running = False
                 elif event.key == ti.ui.SPACE:
                     paused = not paused
+                    if playback and not paused:
+                        playback_started = perf_counter() - canopy.time
                 elif event.key == "r":
                     reset_scene = canopy.scene.name
             with window.GUI.sub_window("Experiment", 0.015, 0.02, 0.28, 0.64) as gui:
                 gui.text(f"Implementation: {args.implementation}")
                 gui.text(f"Scene: {canopy.scene.name} | t = {canopy.time:.3f} s")
                 gui.text(f"Mesh: {len(canopy.positions)} vertices, {len(canopy.scene.triangles)} triangles")
-                gui.text(f"dt = {args.dt:g} s")
+                if playback:
+                    gui.text("Recorded playback")
+                else:
+                    gui.text(f"dt = {args.dt:g} s")
                 gui.text("Pins: " + ", ".join(map(str, canopy.scene.pinned_indices)))
-                canopy.scene.wind.up = gui.slider_float("Up (m/s)", canopy.scene.wind.up, 0., 12.)
-                canopy.scene.wind.gust = gui.slider_float("Gust (m/s)", canopy.scene.wind.gust, 0., 8.)
-                canopy.scene.wind.frequency = gui.slider_float("Freq (Hz)", canopy.scene.wind.frequency, 0., 2.)
+                if playback:
+                    gui.text(f"Recorded wind: {canopy.scene.wind.up:g} m/s up")
+                else:
+                    canopy.scene.wind.up = gui.slider_float("Up (m/s)", canopy.scene.wind.up, 0., 12.)
+                    canopy.scene.wind.gust = gui.slider_float("Gust (m/s)", canopy.scene.wind.gust, 0., 8.)
+                    canopy.scene.wind.frequency = gui.slider_float("Freq (Hz)", canopy.scene.wind.frequency, 0., 2.)
                 if gui.button("Resume" if paused else "Pause"):
                     paused = not paused
-                one_step = gui.button("Single simulation step")
+                    if playback and not paused:
+                        playback_started = perf_counter() - canopy.time
+                one_step = gui.button("Next recorded frame" if playback else "Single simulation step")
                 if gui.button("Reset current scene"):
                     reset_scene = canopy.scene.name
-                if not args.initial_mesh and gui.button("Scene 1: open"):
+                if not playback and not args.initial_mesh and gui.button("Scene 1: open"):
                     reset_scene = "open"
-                if not args.initial_mesh and gui.button("Scene 2: bundled"):
+                if not playback and not args.initial_mesh and gui.button("Scene 2: bundled"):
                     reset_scene = "bundled"
                 wireframe = gui.checkbox("Wireframe", wireframe)
                 gui.text(f"Mean height: {row['mean_height_m']:.3f} m")
                 gui.text(f"Max |edge strain|: {100*row['max_abs_edge_strain']:.1f}%")
-                gui.text(f"Solver compute: {elapsed:.3f} s")
+                if not playback:
+                    gui.text(f"Solver compute: {elapsed:.3f} s")
                 gui.text("Orange dots: fixed corners")
                 gui.text("Arrow: wind (length scaled for display)")
                 gui.text("Space: pause | R: reset | Esc: exit")
@@ -141,11 +162,22 @@ def run_viewer(canopy, cls, args, recorder):
                 if recorder.file:
                     gui.text("CSV recording: resets disabled")
             # A recording corresponds to one continuous scene and timeline.
-            if reset_scene and not recorder.file:
+            if playback:
+                if reset_scene:
+                    playback_started = perf_counter()
+                    canopy.seek(0.)
+                elif one_step:
+                    paused = True
+                    canopy.next_frame()
+                elif not paused and playback_started is not None:
+                    canopy.seek(perf_counter() - playback_started)
+                    paused = canopy.index == len(canopy.times) - 1
+                row = measure(canopy)
+            elif reset_scene and not recorder.file:
                 canopy = cls(scene_from_args(args, reset_scene, canopy.scene.wind))
                 elapsed, steps = 0., 0
                 row = measure(canopy)
-            if not paused or one_step:
+            if not playback and (not paused or one_step):
                 for _ in range(1 if one_step else args.steps_per_frame):
                     start = perf_counter()
                     canopy.step(args.dt)
@@ -186,6 +218,8 @@ def run_viewer(canopy, cls, args, recorder):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 window.save_image(str(path))
             window.show()
+            if playback and playback_started is None:
+                playback_started = perf_counter()
             frame += 1
             if args.frames and frame >= args.frames:
                 break
@@ -211,6 +245,8 @@ def main():
     parser.add_argument("--dt", type=float, default=1/240)
     parser.add_argument("--steps-per-frame", type=int, default=4)
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--record-trajectory", help="save headless simulation poses to an NPZ for playback")
+    parser.add_argument("--replay", help="play a recorded trajectory at simulation speed")
     parser.add_argument("--seconds", type=float, default=5., help="headless simulated duration")
     parser.add_argument("--csv", help="optional measurement CSV; also writes configuration JSON")
     parser.add_argument("--sample-every", type=int, default=24, help="simulation steps per CSV sample")
@@ -229,6 +265,20 @@ def main():
             parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     if args.screenshot and (args.frames == 0 or args.headless):
         parser.error("--screenshot requires a viewer run with --frames > 0")
+    if args.record_trajectory and not args.headless:
+        parser.error("--record-trajectory requires --headless")
+    if args.replay:
+        if args.headless or args.csv or args.inspect_mesh:
+            parser.error("--replay opens the viewer and is incompatible with --headless, --csv, and --inspect-mesh")
+        try:
+            playback = Playback(args.replay)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            parser.error(f"Could not read trajectory: {exc}")
+        import taichi as ti
+        ti.init(arch=getattr(ti, args.backend))
+        args.implementation = playback.implementation
+        run_viewer(playback, None, args, Recorder(None, args))
+        return
     if args.initial_mesh and not args.mesh:
         parser.error("--initial-mesh requires --mesh")
     try:

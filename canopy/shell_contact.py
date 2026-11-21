@@ -47,10 +47,11 @@ class SelfContact:
     def has_intersections(self, positions):
         return ipctk.has_intersections(self.mesh, positions)
 
-    def _project_velocities(self, positions, velocities, dt, target):
+    def _contact_system(self, positions):
+        """Assemble signed gap gradients and the corresponding mass response."""
         vertices = np.empty((len(self.contacts), 4), dtype=np.intp)
         jacobian = np.zeros((len(self.contacts), 4, 3))
-        min_speed = np.empty(len(self.contacts))
+        gaps = np.empty(len(self.contacts))
         for row, contact in enumerate(self.contacts):
             ids = contact.vertex_ids(self.edges, self.faces)
             dof = contact.dof(positions, self.edges, self.faces)
@@ -62,32 +63,39 @@ class SelfContact:
             # Pad to four vertices for one vectorized solve over all contact types.
             vertices[row] = [max(vertex, 0) for vertex in ids]
             jacobian[row, :len(gradient)] = gradient
-            min_speed[row] = (target - distance) / dt
+            gaps[row] = distance
         weighted = jacobian * self.inverse_masses[vertices, None]
         diagonal = np.sum(jacobian * weighted, axis=(1, 2))
         movable = diagonal > 0
         if not movable.any():
-            return velocities
-        vertices, jacobian, min_speed, weighted, diagonal = (
-            array[movable] for array in (vertices, jacobian, min_speed, weighted, diagonal)
+            return None
+        vertices, jacobian, gaps, weighted, diagonal = (
+            array[movable] for array in (vertices, jacobian, gaps, weighted, diagonal)
         )
 
-        # Apply nonnegative impulses with accelerated projected gradient.
-        # The diagonal scaling bounds the effect of constraints sharing vertices.
+        # Bound the effect of constraints sharing vertices for the projected solve.
         touched = np.any(weighted != 0, axis=2)
-        degree = np.bincount(vertices[touched], minlength=len(velocities))
+        degree = np.bincount(vertices[touched], minlength=len(positions))
         relaxation = 1 / np.max(np.where(touched, degree[vertices], 1), axis=1)
         columns = (3 * vertices[:, :, None] + np.arange(3)).reshape(-1)
         starts = np.arange(len(vertices) + 1) * 12
-        shape = (len(vertices), velocities.size)
+        shape = (len(vertices), positions.size)
         gradient = csr_matrix((jacobian.ravel(), columns, starts), shape=shape)
         gradient.eliminate_zeros()
         response = csr_matrix((weighted.ravel(), columns, starts), shape=shape).T
         response.eliminate_zeros()
+        return gaps, gradient, response, relaxation, diagonal
+
+    def _project_velocities(self, positions, velocities, dt, target):
+        system = self._contact_system(positions)
+        if system is None:
+            return velocities
+        gaps, gradient, response, relaxation, diagonal = system
+        min_speed = (target - gaps) / dt
         initial = velocities.ravel()
         rhs = min_speed - gradient @ initial
         step_scale = relaxation / diagonal
-        impulses = extrapolated = np.zeros(len(vertices))
+        impulses = extrapolated = np.zeros_like(diagonal)
         for iteration in range(40):
             residual = rhs - gradient @ (response @ extrapolated)
             updated = np.maximum(0., extrapolated + step_scale * residual)
@@ -113,7 +121,11 @@ class SelfContact:
 
         projected = self._project_velocities(positions, velocities, dt, target)
         step = dt * projected
-        proposed = positions + step
+        accepted, fraction = self._advance_safely(positions, positions + step, step, reach)
+        return accepted, fraction * projected
+
+    def _advance_safely(self, positions, proposed, step, reach):
+        """Check the swept segment and return its accepted endpoint and fraction."""
         gap_limit = 2 * self.guard_distance
         # Reuse the start-of-step broad phase if it covers both projected
         # trajectories plus the guard gap. Otherwise rebuild swept candidates.
@@ -131,9 +143,9 @@ class SelfContact:
             candidate = positions + fraction * step
             self.contacts.build(self.candidates, self.mesh, candidate, gap_limit)
             if self.contacts.empty() and not self.has_intersections(candidate):
-                return candidate, fraction * projected
+                return candidate, fraction
             fraction *= 0.5
-        return positions, np.zeros_like(velocities)
+        return positions, 0.
 
 
 class ContactShellCanopy(ShellCanopy):

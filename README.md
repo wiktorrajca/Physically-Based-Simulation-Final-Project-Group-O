@@ -274,6 +274,110 @@ The fallback can cut motion for the whole mesh in a substep, which introduces
 damping. Contact also adds substantial compute time in dense folds. The solver
 models contact without friction.
 
+### Discrete shells with XPBD contact
+
+Use the same compact pleat to compare with the velocity-based contact solver:
+
+```sh
+python -m pip install -r requirements-contact.txt
+python run_test.py --implementation canopy.position_contact:PositionContactShellCanopy \
+    --scene bundled --mesh meshes/compact-pleat-rest.obj --initial-mesh meshes/compact-pleat-start.obj
+```
+
+The discrete shell forces predict a new pose. The [XPBD](https://mmacklin.com/xpbd.pdf) solver corrects that
+pose by enforcing unilateral signed gap constraints. It linearizes the gap
+from the incoming side, so even a prediction that jumps to the far side
+pushes back toward the original side. The default constraints are rigid
+(zero compliance). Corrections are weighted by inverse mass, and velocities
+are reconstructed from the accepted displacement. Swept CCD checks accepted
+segments and the solver can refresh contact geometry when a segment is cut
+short. This reference implementation uses the detailed mesh and the shell's
+original substep cap. It is intended for correctness comparisons, with
+headless runs for timing.
+
+The full mesh takes longer than real time to simulate, especially during
+deployment. To see the exact simulated frames at simulation speed, record
+the trajectory once and open it in the viewer:
+
+```sh
+python run_test.py --implementation canopy.position_contact:PositionContactShellCanopy \
+    --scene bundled --mesh meshes/compact-pleat-rest.obj --initial-mesh meshes/compact-pleat-start.obj \
+    --headless --seconds 5 --record-trajectory results/compact-xpbd.npz
+python run_test.py --replay results/compact-xpbd.npz
+```
+
+The recording includes the topology, pins, wind settings, and original poses
+(60 samples per second with default settings). The viewer follows elapsed
+wall time and displays saved frames without interpolation. Space pauses or
+resumes, R rewinds, and the next-frame button advances one saved pose.
+Camera and wireframe controls work during playback. To change wind, record
+another run with new settings.
+
+### Newton VBD comparison
+
+The benchmark uses Newton's self-contact solver on the same 512-triangle
+compact pleat, with the same wind, gravity, and pin positions. Newton uses
+its own membrane and bending model, so this compares two complete solvers.
+The faster tested settings produced limited opening of the compact pleat.
+Evaluate opening extent alongside collision counts and computation time.
+Install Newton in a separate environment:
+
+```sh
+python3.12 -m venv .venv/newton-benchmark
+.venv/newton-benchmark/bin/python -m pip install newton==1.8.0 warp-lang==1.19.0 numpy==2.5.4 ipctk==1.6.1
+
+.venv/newton-benchmark/bin/python -m benchmarks.newton_pleat --hz 60
+.venv/newton-benchmark/bin/python -m benchmarks.newton_pleat --hz 240
+.venv/newton-benchmark/bin/python -m benchmarks.newton_pleat --solver xpbd --hz 240
+```
+
+On macOS the Newton run uses CPU. With a compatible NVIDIA GPU, pass
+`--device cuda:0` for the Newton run. Timings exclude Newton's JIT warm-up,
+rendering, and the independent IPC Toolkit intersection audit. The audit
+examines every output pose. Compare opening extent and pin error alongside
+the timings, since a nearly stationary pose can pass the intersection check.
+
+To run Newton live with the original procedural bundled scene and interactive
+wind controls, install the viewer dependency in the Newton environment:
+
+```sh
+.venv/newton-benchmark/bin/python -m pip install taichi==1.7.4
+.venv/newton-benchmark/bin/python run_test.py \
+    --implementation canopy.newton_vbd:NewtonVBDCanopy \
+    --scene bundled --dt 0.016666666666666666 --steps-per-frame 1
+```
+
+To watch a Newton run in the project's viewer, save its poses and replay
+them using the regular project environment:
+
+```sh
+.venv/newton-benchmark/bin/python -m benchmarks.newton_pleat --hz 60 --seconds 3 \
+    --record-trajectory results/newton-pleat.npz
+.venv/bin/python run_test.py --replay results/newton-pleat.npz
+```
+
+### Experimental native shell contact preview
+
+Use the 32-triangle preview pleat for live interaction. It packs a 2 m sheet
+above the same 8 cm pin square as the 512-triangle compact pleat. Its coarse
+mesh resolves fewer wrinkles, so use the compact pleat for detailed comparisons.
+Contact corrections can heavily damp motion and prevent the pleat from opening.
+Build the preview library with a C++17 compiler on macOS or Linux:
+
+```sh
+python -m pip install -r requirements-contact.txt
+c++ -O3 -std=c++17 -shared -fPIC canopy/preview_contact.cpp -o canopy/_preview_contact.so
+python run_test.py --implementation canopy.preview_contact:PreviewContactShellCanopy \
+    --scene bundled --mesh meshes/preview-pleat-rest.obj --initial-mesh meshes/preview-pleat-start.obj
+```
+
+The preview computes normal impulses in C++ and uses three internal substeps
+per default runner step. It accepts the proposed motion when swept collision
+detection clears it. Otherwise it bounds vertex motion with local separating
+planes, then checks the resulting pose for intersections before accepting it.
+The local limits can damp the cloth in tight contact. The preview uses a
+different mesh and timestep from the detailed run.
+
 ### Repeatable runs and measurements
 
 ```sh
