@@ -61,12 +61,31 @@ class Recorder:
 
 
 def run_headless(canopy, args, recorder):
+    from canopy.rigidbody import RigidBody, RigidBodyWorld
+
+    rigid_world = RigidBodyWorld(canopy.scene.gravity) if args.rigid_bodies else None
+    if rigid_world:
+        rigid_world.add(RigidBody(position=[-0.25, 3.2, 0.], velocity=[0.0, -0.2, 0.0],
+                                  radius=0.12, restitution=0.45))
+        rigid_world.add(RigidBody(position=[0.30, 3.8, 0.15], velocity=[-0.15, -0.35, 0.05],
+                                  radius=0.10, restitution=0.45))
     elapsed = 0.
     row = recorder.record(canopy, elapsed)
     steps = 0
     while canopy.time < args.seconds-1e-12:
         start = perf_counter()
-        canopy.step(min(args.dt, args.seconds-canopy.time))
+        dt = min(args.dt, args.seconds-canopy.time)
+        canopy.step(dt)
+        if rigid_world:
+            rigid_world.step(dt)
+            for body in rigid_world.bodies:
+                body.resolve_mesh(canopy.positions, canopy.scene.triangles,
+                                  canopy.velocities)
+                radius = body.bounding_sphere_radius()
+                if body.position[1] < radius:
+                    body.position[1] = radius
+                    if body.velocity[1] < 0:
+                        body.velocity[1] *= -body.restitution
         elapsed += perf_counter()-start
         steps += 1
         if steps % args.sample_every == 0 or canopy.time >= args.seconds-1e-12:
@@ -78,6 +97,7 @@ def run_viewer(canopy, cls, args, recorder):
     # Keep headless runs independent of graphics and Taichi initialization.
     import numpy as np
     import taichi as ti
+    from canopy.rigidbody import RigidBody, RigidBodyWorld
 
     window = ti.ui.Window("Canopy comparison", (1280, 800), vsync=True)
     canvas = window.get_canvas()
@@ -98,6 +118,20 @@ def run_viewer(canopy, cls, args, recorder):
     for x in np.linspace(-2.5, 2.5, 11):
         grid_points.extend([[x, 0, -2.5], [x, 0, 2.5], [-2.5, 0, x], [2.5, 0, x]])
     grid.from_numpy(np.array(grid_points, dtype=np.float32))
+    rigid_positions = ti.Vector.field(3, ti.f32, shape=2)
+
+    def make_rigid_world():
+        world = RigidBodyWorld(canopy.scene.gravity)
+        world.add(RigidBody(position=[-0.25, 3.2, 0.], velocity=[0.0, -0.2, 0.0],
+                            radius=0.12, restitution=0.45))
+        world.add(RigidBody(position=[0.30, 3.8, 0.15], velocity=[-0.15, -0.35, 0.05],
+                            radius=0.10, restitution=0.45))
+        return world
+
+    rigid_world = make_rigid_world() if args.rigid_bodies else None
+    if rigid_world:
+        rigid_positions.from_numpy(np.asarray(
+            [body.position for body in rigid_world.bodies], dtype=np.float32))
     paused, wireframe = False, False
     elapsed, steps, frame = 0., 0, 0
     row = recorder.record(canopy, elapsed)
@@ -135,6 +169,8 @@ def run_viewer(canopy, cls, args, recorder):
                 gui.text(f"Max |edge strain|: {100*row['max_abs_edge_strain']:.1f}%")
                 gui.text(f"Solver compute: {elapsed:.3f} s")
                 gui.text("Orange dots: fixed corners")
+                if args.rigid_bodies:
+                    gui.text("Rigid bodies: 2 falling spheres")
                 gui.text("Arrow: wind (length scaled for display)")
                 gui.text("Space: pause | R: reset | Esc: exit")
                 gui.text("Hold right mouse + WASD/QE: move camera")
@@ -143,12 +179,23 @@ def run_viewer(canopy, cls, args, recorder):
             # A recording corresponds to one continuous scene and timeline.
             if reset_scene and not recorder.file:
                 canopy = cls(scene_from_args(args, reset_scene, canopy.scene.wind))
+                rigid_world = make_rigid_world() if args.rigid_bodies else None
                 elapsed, steps = 0., 0
                 row = measure(canopy)
             if not paused or one_step:
                 for _ in range(1 if one_step else args.steps_per_frame):
                     start = perf_counter()
                     canopy.step(args.dt)
+                    if rigid_world:
+                        rigid_world.step(args.dt)
+                        for body in rigid_world.bodies:
+                            body.resolve_mesh(canopy.positions, canopy.scene.triangles,
+                                              canopy.velocities)
+                            radius = body.bounding_sphere_radius()
+                            if body.position[1] < radius:
+                                body.position[1] = radius
+                                if body.velocity[1] < 0:
+                                    body.velocity[1] *= -body.restitution
                     elapsed += perf_counter()-start
                     steps += 1
                     if steps % args.sample_every == 0:
@@ -156,6 +203,9 @@ def run_viewer(canopy, cls, args, recorder):
                 row = measure(canopy)
             vertices.from_numpy(canopy.positions.astype(np.float32))
             pins.from_numpy(canopy.scene.pin_positions.astype(np.float32))
+            if rigid_world:
+                rigid_positions.from_numpy(np.asarray(
+                    [body.position for body in rigid_world.bodies], dtype=np.float32))
             origin = np.array([-1.4, 0.4, 0.])
             tip = origin + 0.10*canopy.scene.wind.velocity(origin[None], canopy.time)[0]
             direction = tip-origin
@@ -177,6 +227,8 @@ def run_viewer(canopy, cls, args, recorder):
             render_scene.mesh(vertices, indices=indices, color=(0.3, 0.65, 0.9),
                               two_sided=True, show_wireframe=wireframe)
             render_scene.particles(pins, radius=0.035, color=(1, 0.45, 0.1))
+            if rigid_world:
+                render_scene.particles(rigid_positions, radius=0.10, color=(1.0, 0.25, 0.25))
             render_scene.lines(grid, width=1, color=(0.3, 0.34, 0.39))
             render_scene.lines(wind_lines, width=4, color=(0.4, 1, 0.65))
             canvas.set_background_color((0.07, 0.09, 0.13))
@@ -217,6 +269,8 @@ def main():
     parser.add_argument("--backend", choices=["cpu", "metal", "vulkan", "cuda"], default="cpu")
     parser.add_argument("--frames", type=int, default=0, help="close viewer after N frames (0: unlimited)")
     parser.add_argument("--screenshot", help="save last viewer frame; requires --frames")
+    parser.add_argument("--rigid-bodies", action="store_true",
+                        help="add two falling spheres and test canopy/rigid-body collisions")
     args = parser.parse_args()
     import math
     for name in ("dt", "seconds", "size", "mesh_scale"):
