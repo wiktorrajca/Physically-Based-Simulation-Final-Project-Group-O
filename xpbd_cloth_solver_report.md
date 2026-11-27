@@ -1,4 +1,4 @@
-# XPBD Parachute Canopy Solver — Technical Report
+# XPBD Cloth Solver — Technical Report
 
 ## 1. Core Concepts
 
