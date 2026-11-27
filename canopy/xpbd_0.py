@@ -1,5 +1,5 @@
 """
-XPBD canopy solver, v1 — hybrid projection (Colored GS stretch + Jacobi bend),
+XPBD canopy solver, v0 — hybrid projection (Colored GS stretch + Jacobi bend),
 compile-time static color-range unrolling (zero GPU->CPU loop-bound stalls),
 race-free fused substep, and zero-sync GPU stepping.
 """
