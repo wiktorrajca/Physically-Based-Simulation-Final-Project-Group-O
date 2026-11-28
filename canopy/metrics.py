@@ -10,7 +10,7 @@ def measure(canopy):
     strain = lengths/rest_lengths - 1
     p = canopy.positions[scene.triangles]
     cross = np.cross(p[:, 1]-p[:, 0], p[:, 2]-p[:, 0])
-    return {
+    row = {
         "time_s": canopy.time,
         "mean_height_m": float(canopy.positions[:, 1].mean()),
         "max_speed_m_s": float(np.linalg.norm(canopy.velocities, axis=1).max()),
@@ -22,3 +22,11 @@ def measure(canopy):
         "pin_error_m": float(np.linalg.norm(
             canopy.positions[scene.pinned_indices]-scene.pin_positions, axis=1).max()),
     }
+
+    if hasattr(canopy, "suspension_anchor"):
+        del row["pin_error_m"]
+        if hasattr(canopy, "line_lengths"):
+            distances = np.linalg.norm(canopy.positions[scene.pinned_indices] - canopy.suspension_anchor, axis=1)
+            row["max_line_overrun_m"] = float(np.maximum(distances - canopy.line_lengths, 0.).max())
+            row["opening_time_s"] = canopy.opened_at
+    return row

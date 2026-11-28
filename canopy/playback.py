@@ -11,11 +11,17 @@ from .scene import Scene, Wind
 
 class TrajectoryCapture:
     def __init__(self):
+        self.wind_history = []
         self.times = []
+        self.suspension_anchor = None
         self.positions = []
         self.velocities = []
 
     def sample(self, canopy):
+        if not self.times:
+            self.suspension_anchor = getattr(canopy, "suspension_anchor", None)
+        wind = canopy.scene.wind
+        self.wind_history.append((wind.up, wind.gust, wind.frequency))
         self.times.append(canopy.time)
         self.positions.append(canopy.positions.copy())
         self.velocities.append(canopy.velocities.copy())
@@ -31,7 +37,8 @@ class TrajectoryCapture:
                     file, times=self.times, positions=self.positions, velocities=self.velocities,
                     rest=scene.rest_positions, triangles=scene.triangles, pins=scene.pinned_indices,
                     pin_positions=scene.pin_positions, scene=scene.name, implementation=implementation,
-                    wind=[scene.wind.up, scene.wind.gust, scene.wind.frequency],
+                    wind=self.wind_history[0], wind_history=self.wind_history,
+                    **({"suspension_anchor": self.suspension_anchor} if self.suspension_anchor is not None else {}),
                 )
             temporary.replace(path)
         finally:
@@ -51,7 +58,12 @@ class Playback:
             rest, triangles = validate_mesh(data["rest"], data["triangles"])
             pins, pin_positions = data["pins"], data["pin_positions"]
             wind = data["wind"]
+            self.wind_history = data["wind_history"] if "wind_history" in data else None
             name = str(data["scene"].item())
+            if "suspension_anchor" in data:
+                self.suspension_anchor = data["suspension_anchor"]
+                if self.suspension_anchor.shape != (3,) or not np.isfinite(self.suspension_anchor).all():
+                    raise ValueError("Invalid suspension anchor")
         if (self.times.ndim != 1 or len(self.times) == 0
                 or self.times[0] != 0 or not np.isfinite(self.times).all()
                 or np.any(np.diff(self.times) <= 0)):
@@ -61,17 +73,23 @@ class Playback:
                 or not np.isfinite(self.frames).all()
                 or not np.isfinite(self.frame_velocities).all()):
             raise ValueError("Invalid trajectory poses")
-        if (pins.shape != (4,) or not np.issubdtype(pins.dtype, np.integer)
+        if (pins.ndim != 1 or len(pins) < 4 or (len(pins) != 4 and not hasattr(self, "suspension_anchor"))
+                or np.unique(pins).size != len(pins) or not np.issubdtype(pins.dtype, np.integer)
                 or pins.min() < 0 or pins.max() >= len(rest)
-                or pin_positions.shape != (4, 3) or not np.isfinite(pin_positions).all()):
+                or pin_positions.shape != (len(pins), 3) or not np.isfinite(pin_positions).all()):
             raise ValueError("Invalid trajectory pins")
         if wind.shape != (3,) or not np.isfinite(wind).all():
             raise ValueError("Invalid trajectory wind settings")
+        if self.wind_history is not None and (self.wind_history.shape != (len(self.times), 3)
+                                               or not np.isfinite(self.wind_history).all()):
+            raise ValueError("Invalid trajectory wind history")
         self.scene = Scene(name, rest, triangles, self.frames[0], pins,
                            pin_positions, wind=Wind(*wind))
         self.seek(0.)
 
     def _show(self, index):
+        if self.wind_history is not None:
+            self.scene.wind.up, self.scene.wind.gust, self.scene.wind.frequency = self.wind_history[index]
         self.index = index
         self.time = float(self.times[index])
         self.positions = self.frames[index]

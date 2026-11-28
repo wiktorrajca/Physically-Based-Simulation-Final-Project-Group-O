@@ -721,6 +721,19 @@ class XPBDCanopy(Canopy):
         self.fy.from_numpy(f[:, 1].astype(np.float32))
         self.fz.from_numpy(f[:, 2].astype(np.float32))
 
+    def _solve_constraints(self, inv_h2: float, iterations: int):
+        """Project cloth constraints; subclasses may couple contact passes."""
+        if self.projection == "hybrid":
+            self._k_constraints_hybrid(inv_h2, self.jacobi_omega, iterations)
+        elif self.projection == "serial":
+            self._k_constraints_serial(inv_h2, iterations)
+        else:
+            self._k_constraints_colored(inv_h2, iterations)
+
+    def _after_constraints(self, dt: float):
+        """Optional substep correction before velocities are reconstructed."""
+        pass
+
     def _step(self, dt: float):
         dt = float(dt)
         if not math.isfinite(dt) or dt <= 0.0:
@@ -769,12 +782,9 @@ class XPBDCanopy(Canopy):
                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                 )
 
-            if self.projection == "hybrid":
-                self._k_constraints_hybrid(inv_h2, self.jacobi_omega, self.iterations)
-            elif self.projection == "serial":
-                self._k_constraints_serial(inv_h2, self.iterations)
-            else:
-                self._k_constraints_colored(inv_h2, self.iterations)
+            self._solve_constraints(inv_h2, self.iterations)
+
+            self._after_constraints(h)
 
         self._k_recover_and_pins(inv_h, self.max_velocity)
 

@@ -1,2 +1,6 @@
 # Optional continuous collision detection for ContactShellCanopy.
 ipctk==1.6.1
+# Sparse quadratic solve for coupled XPBD self-contact.
+clarabel==0.11.1
+# Union of projected triangles for the deployment experiment.
+shapely==2.2.0

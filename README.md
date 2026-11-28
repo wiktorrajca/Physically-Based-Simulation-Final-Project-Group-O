@@ -313,6 +313,303 @@ resumes, R rewinds, and the next-frame button advances one saved pose.
 Camera and wireframe controls work during playback. To change wind, record
 another run with new settings.
 
+### XPBD cloth with self-contact
+
+`PositionContactXPBDCanopy` couples Taichi XPBD cloth constraints with CPU contact
+constraints inside every internal substep. It starts with the configured cloth
+iterations, then alternates contact with further cloth sweeps, for at most eight
+contact passes. Each pass refreshes nearby pairs and distance gradients at the
+latest accepted pose. Contact multipliers persist through these passes and reset
+at the next substep, following the accumulated multiplier update in
+[XPBD](https://matthias-research.github.io/pages/publications/XPBD.pdf).
+
+The contact block uses a sparse, mass-weighted solve with nonnegative total
+multipliers. Clarabel solves for the smallest mass-weighted vertex displacement
+that satisfies the active contact planes. The SciPy multiplier solver serves as
+a fallback if Clarabel is unavailable or cannot solve a block. Point-point and
+interior point-edge gaps and normals are assembled in NumPy batches on dense meshes.
+The solver adds constraints when correcting one pair would violate another.
+Continuous collision detection checks every accepted segment. If a segment is
+shortened, both material and contact multiplier increments are shortened too.
+The actual rounded float32 endpoints are checked before being written to Taichi.
+Several accepted segments can form a curved path within one substep. Velocities
+are reconstructed from the final accepted displacement.
+
+Constructor options include `coupling_iterations=8`, `contact_iterations=2000`
+(per contact active-set solve), and `contact_tolerance=1e-6` metres. The solver's
+`contact_statistics` reports passes, limited passes, unconverged contact blocks,
+and the most recent linearized gap error. Swept checks remain active when a
+contact block reaches its iteration limit.
+
+```sh
+.venv/bin/python run_test.py \
+    --implementation canopy.xpbd_contact:PositionContactXPBDCanopy \
+    --scene bundled --mesh meshes/compact-pleat-rest.obj \
+    --initial-mesh meshes/compact-pleat-start.obj --steps-per-frame 1
+
+.venv/bin/python run_test.py \
+    --implementation canopy.xpbd_contact:ContactXPBDCanopy \
+    --scene bundled --mesh meshes/compact-pleat-rest.obj \
+    --initial-mesh meshes/compact-pleat-start.obj --steps-per-frame 1
+```
+
+Install `requirements-contact.txt` in the project environment. These adapters
+transfer data between Taichi and CPU contact code, adding substantial computation.
+`ContactXPBDCanopy` preserves the original velocity-based correction after each
+substep for comparison. The previous sequential position-contact adapter is also
+available as `canopy.xpbd_contact:SequentialPositionContactXPBDCanopy`.
+
+On the development Mac, the first compact-pleat timestep (1/240 s, eight
+substeps) took 74.4 s with the earlier coupled solver and 39.4 s with Clarabel
+and batched contact geometry. All 64 published segments in each run passed
+independent swept and static checks. On the same saved first cloth prediction
+from the bundled 24Spheroid, one contact pass took 23.3 s before and 6.9 s after.
+Both met the 1 µm linearized contact tolerance. These are startup measurements.
+
+In the earlier SciPy-only 0.02 s compact-pleat comparison, the coupled version reached summed projected
+area 1.37 m² versus 0.0185 m² for sequential position contact. All 320 published
+coupled segments passed independent swept and intersection checks, with zero pin
+drift. The runs took approximately 133 s and 95 s respectively on the development
+Mac. Mean absolute edge strain was 3.6%, with maximum 26% at the end of the coupled
+run. This comparison establishes improved motion, while material convergence and
+deployment quality need further evaluation. Both runs used the same material
+compliances, pins, wind, starting mesh, and timestep. The coupled version adds
+alternating constraint passes as described above.
+
+A longer coupled run reached 0.1 simulated seconds in about 143 s, with projected
+area 2.23 m². All 1,536 published segments passed independent swept and static
+checks, with zero pin drift. Final mean absolute edge strain was 2.0%, with maximum
+21%. Early motion reached the cloth solver's existing 60 m/s velocity cap.
+
+The shell-based comparison classes remain available under `canopy.shell_contact`
+and `canopy.position_contact`.
+
+### Swept contact search for XPBD
+
+Run the compact pleat with the same coupled XPBD solver and a local contact search:
+
+```sh
+.venv/bin/python run_test.py \
+  --implementation canopy.xpbd_contact:SweptContactXPBDCanopy \
+  --scene bundled --mesh meshes/compact-pleat-rest.obj \
+  --initial-mesh meshes/compact-pleat-start.obj --steps-per-frame 1
+```
+
+For each proposed movement, IPC forms a box around the start and end of each
+primitive and pads it by half the target separation. Overlapping boxes supply
+pairs for the contact solve. Corrections can bring a different pair together,
+so the solver performs a fresh swept check along the corrected path and checks
+the float32 positions it publishes. The next pass rebuilds the search from
+the accepted geometry.
+
+### Original 24Spheroid accordion experiment
+
+The archived starting mesh gathers the rim into 20 pleats. Successive rings alternate
+inward and outward around an open central channel, stacking the fabric into a
+32.5 × 32.5 × 45.8 cm bundle. The four original skirt pins form a 15.1 cm
+square. The matching rest OBJ contains the original 4,800 faces and their
+2,520 cloth vertices. The original OBJ also contains 28 line segments and eight
+additional vertices used by those lines. The cloth-only rest OBJ omits that line
+geometry, and this experiment uses the four fixed skirt pins.
+The initial mean absolute edge strain is 4.6% (41.95% for procedural bundling).
+IPC measures about 1.44 mm minimum initial separation between nonincident
+features. Both rest lengths and bending targets come from the rest OBJ.
+
+```sh
+.venv/bin/python run_test.py \
+  --implementation canopy.xpbd_contact:SweptContactXPBDCanopy \
+  --scene bundled --mesh meshes/24Spheroid-rest.obj \
+  --initial-mesh meshes/archive/24Spheroid-accordion-start.obj \
+  --dt 0.00020833333333333335 --steps-per-frame 1 --start-paused
+```
+
+Press Space to run or use **Single simulation step** to inspect the release.
+The small timestep above gives earlier visual feedback during dense initial
+contact. In a CPU startup test, the horizontal spans grew from 32.5 cm to
+about 37 cm in the first 0.005 simulated seconds. All 1,536 published segments
+passed independent swept and endpoint collision checks with zero pin drift.
+This verifies early widening. Full inflation remains unverified.
+
+### Measure 24Spheroid deployment
+
+Use the same accordion command above with
+`--implementation canopy.xpbd_contact:DeploymentCanopy` to let the four skirt
+vertices move. Four massless lines connect them to one fixed ground anchor.
+Each line limits the maximum distance and allows slack. The straight segments
+in the viewer show the endpoints. The cloth uses the swept-contact XPBD solver.
+
+To try one contact correction per substep, use
+`--implementation canopy.xpbd_contact:SinglePassDeploymentCanopy` with the
+same command. Both versions use eight XPBD substeps by default. The single-pass
+version checks the movement after each correction and defers any further cloth
+adjustment to the next substep. Use
+`--implementation canopy.xpbd_contact:SingleStepDeploymentCanopy` for the
+one-substep experiment, which makes one contact call per full timestep.
+
+The opening time is the first simulation step at which the top-view silhouette
+covers at least 90% of the rest dome’s projected area. Overlapping folds count
+once and the vent contributes no area. The viewer pauses at that step.
+For a headless measurement, replace `--start-paused` with
+`--headless --seconds 60`. The run stops at the threshold or at 60 simulated
+seconds and prints the footprint fraction. A null opening time means the
+threshold was never observed during the run.
+
+### Run the lecture shell on the bundled 24Spheroid
+
+The shell can use the same four suspension lines and accordion mesh as the
+deployment experiment. It integrates the lecture’s edge, area, and dihedral
+energies with a linearly implicit step. The sparse solve accounts for how the
+elastic forces change during the step. Both contact variants find candidate
+pairs along the predicted motion and check the accepted movement with swept CCD.
+
+```sh
+.venv/bin/python run_test.py \
+  --implementation canopy.implicit_shell:DeploymentPositionShell \
+  --scene bundled --mesh meshes/24Spheroid-rest.obj \
+  --initial-mesh meshes/archive/24Spheroid-accordion-start.obj \
+  --dt 0.00020833333333333335 --steps-per-frame 1 --start-paused
+```
+
+For a lighter preview, use `meshes/archive/24Spheroid-preview-rest.obj` and
+`meshes/archive/24Spheroid-preview-accordion-start.obj` together in the same command.
+These meshes retain all 21 radial rings and both extremes of each of the
+20 accordion pleats. They sample every third vertex around each ring,
+reducing the shell from 4,800 to 1,600 triangles. The automatic skirt
+attachments select the same four physical points. Changes in triangulation
+affect cloth stiffness and the opening motion. For a faster preview, use
+`--dt 0.00034722222222222224` (1/2880 s). For rough motion studies, use
+`--dt 0.0010416666666666667 --shell-max-substep 0.0010416666666666667`
+(1/960 s). Both flags are needed for that larger internal step.
+
+For faster position contact on a packed canopy, build the optional native
+helper once on each Mac, then use the same run command:
+
+```sh
+c++ -O3 -std=c++17 -shared -fPIC canopy/contact_sweeps.cpp -o canopy/_contact_sweeps.so
+```
+
+Rebuild the helper and restart the viewer after updating it. The position-contact
+shell remembers the previous step’s loaded contacts by their vertex IDs. When
+a contact matches, the helper starts from its previous force and uses up to
+four prediction sweeps. A cold start uses up to twelve. The solver
+checks all candidate contacts after solving for those forces and still checks
+the final movement for crossings. Without the library, the shell uses the
+original contact solve.
+
+Use `canopy.implicit_shell:DeploymentVelocityShell` in the same command to
+project velocities using contact impulses. The position variant uses swept
+XPBD constraints. For the four-fixed-pin experiment, use `ImplicitPositionShell`
+or `ImplicitVelocityShell` from the same module.
+
+### Inflate the bundled 24Spheroid in straight upwind
+
+`InflatingDeploymentShell` uses the same shell and swept self-contact solver
+with four suspension lines. Edge stiffness is 300, area stiffness is 100, and
+bending stiffness is 0.005. The updraft supplies a prescribed pressure
+difference across the fabric. It ramps from zero to half the air density
+times the squared updraft speed over the first 0.2 simulated seconds.
+At 5 m/s this is 15.3 Pa. Face winding on the upright rest canopy defines
+the outward side throughout the fold. This approximation assumes a consistently
+wound, vented dome and omits air leakage and flow between folds.
+
+```sh
+.venv/bin/python run_test.py \
+  --implementation canopy.implicit_shell:InflatingDeploymentShell \
+  --scene bundled --mesh meshes/24Spheroid-rest.obj \
+  --initial-mesh meshes/24Spheroid-packed-pleats.obj \
+  --upwind 5 --gust 0 --dt 0.00020833333333333335 \
+  --steps-per-frame 1 --continue-after-opening
+```
+
+For the open comparison, use `--scene open` and omit `--initial-mesh`.
+Both runs then use the same material and aerodynamic settings. The packed OBJ
+stores the circumference in radial pleats and folds the height twice. Both OBJ
+files use the same 2,520 vertices and 4,800 triangles. The packed starting
+footprint is 0.0347 m², compared with 0.0695 m² for the original accordion.
+Mean absolute edge-length error at release falls from 4.6% to 1.3%.
+
+To distribute the suspension around the rim, replace the implementation in
+the same command with `canopy.implicit_shell:DistributedSuspensionShell`.
+This version retains the four original lines and adds three lines between each
+pair around the outer skirt. Spacing is measured along the rest mesh boundary.
+All sixteen tension-only lines meet at the same anchor. Recorded trajectories
+include the attachment vertices so the live and replay viewers draw the same rig.
+
+To reinforce the crown, use `canopy.implicit_shell:ReinforcedCrownShell`
+with the same bundled mesh and wind settings. It keeps the sixteen-line rig and
+adds a shape-matching force over the upper half of the dome. The force aims
+at the panel’s rest curvature in its current position and orientation. Its
+weight increases smoothly toward the vent. It engages as the skirt spreads
+from 60% to 80% of its rest span and the vent-to-skirt distance grows from
+85% to 110% of its rest value. This is a prescribed shape-assist model.
+
+### Experimental local step limiting
+
+Use `canopy.xpbd_contact:LocalContactXPBDCanopy` in the same command to try
+local limiting. When the swept solver shortens a proposal, this variant looks
+for individual vertex–face and edge–edge pairs that limit continuous motion.
+It also marks vertices in pairs that violate endpoint clearance. It shortens
+the proposed displacement on those vertices and tests the entire resulting
+motion again, since nearby triangles can now travel along different paths.
+It chooses this alternative when the swept-checked step retains more of the
+proposed mass-weighted displacement. The solver then verifies the actual
+float32 endpoint and path before publication. Material and contact multiplier
+increments use the smallest accepted scale among the stencil's moving vertices.
+
+`local_attempts` and `local_accepts` count blocked proposals and successful
+local alternatives. Dividing `global_motion_sum` and `retained_motion_sum` by
+`local_attempts` gives the average proposed motion fraction retained on those
+same proposals, before the final float32 check.
+
+### Experimental CCFR-style contact
+
+`canopy.ccfr:CCFRXPBDCanopy` is a CPU contact prototype based on
+[Convex Collision-Free Regions](https://arxiv.org/html/2607.26901v1). It constructs
+mass-shared supporting-plane regions from vertex–face and edge–edge pairs,
+including every primitive endpoint. Each vertex is projected independently after
+each XPBD cloth sweep. A finite movement bound protects interactions beyond the
+current search neighborhood.
+
+The implementation uses a small feasible active-set solver for local Euclidean
+projection. The paper describes Plesnik ERO projection. Physical response uses
+pairwise XPBD normal repulsion with accumulated substep multipliers. The paper's
+visibility-weighted response and friction are outside this prototype's scope.
+These differences matter when interpreting the comparison with the paper.
+
+Default settings are a 5 mm search/movement radius per pass, 0.05 mm contact
+offset, 0.5 mm repulsion range, and repulsion compliance 0.001 m/N. Material
+substeps and iteration counts come from the existing XPBD solver. The movement
+radius can restrict attainable velocities. Float32 publication searches for a
+representable endpoint satisfying the same local region, preserving sliding
+motion when a rounding error would otherwise require a large backoff.
+
+```sh
+.venv/bin/python run_test.py \
+    --implementation canopy.ccfr:CCFRXPBDCanopy \
+    --scene bundled --mesh meshes/compact-pleat-rest.obj \
+    --initial-mesh meshes/compact-pleat-start.obj --steps-per-frame 1
+```
+
+Independent audits are enabled by default. Each published segment is checked
+with IPC Toolkit Additive CCD and a static intersection test. When conservative
+CCD reports a shorter bound, a separate swept-candidate search must certify a
+plane separating the complete swept convex hulls of every candidate pair. An
+uncertified movement raises an error. Audit results and time spent on region
+construction, projection, repulsion, and checking are in `contact.statistics`.
+
+This is an additional experimental implementation. The compact-fold trial still
+shows restricted opening, so it is useful for comparing local contact behavior
+and its costs before adopting it for the canopy.
+
+In the 0.1 s compact-fold trial, this variant took about 120 s and reached summed
+projected area 0.27 m². All 384 published segments were certified with zero pin
+drift. Final mean absolute edge strain was 2.0%, with maximum 36%. Region
+construction accounted for about 99 s of the run. The coupled XPBD comparison
+reached 2.23 m² in about 143 s. The CCFR-style prototype therefore remains a
+restricted-opening experiment on this scene. Its numerical projection and
+repulsion choices differ from the paper, so this does not establish the
+performance of the authors' implementation.
+
 ### Newton VBD comparison
 
 The benchmark uses Newton's self-contact solver on the same 512-triangle

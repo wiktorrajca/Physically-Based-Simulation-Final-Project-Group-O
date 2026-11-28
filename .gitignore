@@ -5,3 +5,4 @@ __pycache__/
 results/
 imgui.ini
 canopy/_preview_contact.so
+canopy/_contact_sweeps.so

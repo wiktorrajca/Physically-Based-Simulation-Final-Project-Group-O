@@ -4,6 +4,7 @@ import csv
 import importlib
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -61,6 +62,11 @@ class Recorder:
             self.file.close()
 
 
+def deployment_finished(canopy, args):
+    return (not args.continue_after_opening and canopy.scene.name == "bundled"
+            and getattr(canopy, "opened_at", None) is not None)
+
+
 def run_headless(canopy, args, recorder):
     elapsed = 0.
     row = recorder.record(canopy, elapsed)
@@ -68,17 +74,23 @@ def run_headless(canopy, args, recorder):
     if capture:
         capture.sample(canopy)
     steps = 0
-    while canopy.time < args.seconds-1e-12:
+    while canopy.time < args.seconds-1e-12 and not deployment_finished(canopy, args):
         start = perf_counter()
         canopy.step(min(args.dt, args.seconds-canopy.time))
         elapsed += perf_counter()-start
         steps += 1
-        if steps % args.sample_every == 0 or canopy.time >= args.seconds-1e-12:
+        finished = canopy.time >= args.seconds-1e-12 or deployment_finished(canopy, args)
+        if steps % args.sample_every == 0 or finished:
             row = recorder.record(canopy, elapsed)
-        if capture and (steps % args.steps_per_frame == 0 or canopy.time >= args.seconds-1e-12):
+        if capture and (steps % args.steps_per_frame == 0 or finished):
             capture.sample(canopy)
     if capture:
         capture.save(args.record_trajectory, canopy.scene, args.implementation)
+    if hasattr(canopy, "open_area"):
+        from canopy.deployment import footprint
+        area = footprint(canopy.positions, canopy.triangles)
+        row.update(footprint_m2=area, rest_footprint_m2=canopy.open_area,
+                   opening_fraction=area / canopy.open_area)
     print(json.dumps(row, indent=2))
 
 
@@ -99,14 +111,18 @@ def run_viewer(canopy, cls, args, recorder):
     vertices = ti.Vector.field(3, ti.f32, shape=len(canopy.positions))
     indices = ti.field(ti.i32, shape=canopy.scene.triangles.size)
     indices.from_numpy(canopy.scene.triangles.ravel())
-    pins = ti.Vector.field(3, ti.f32, shape=4)
+    count = len(canopy.scene.pinned_indices)
+    pins = ti.Vector.field(3, ti.f32, shape=count)
+    tethered = hasattr(canopy, "suspension_anchor")
+    if tethered:
+        lines = ti.Vector.field(3, ti.f32, shape=2 * count)
     wind_lines = ti.Vector.field(3, ti.f32, shape=6)
     grid = ti.Vector.field(3, ti.f32, shape=44)
     grid_points = []
     for x in np.linspace(-2.5, 2.5, 11):
         grid_points.extend([[x, 0, -2.5], [x, 0, 2.5], [-2.5, 0, x], [2.5, 0, x]])
     grid.from_numpy(np.array(grid_points, dtype=np.float32))
-    paused, wireframe = False, False
+    paused, wireframe = args.start_paused, False
     playback = isinstance(canopy, Playback)
     playback_started = None
     elapsed, steps, frame = 0., 0, 0
@@ -124,7 +140,7 @@ def run_viewer(canopy, cls, args, recorder):
                         playback_started = perf_counter() - canopy.time
                 elif event.key == "r":
                     reset_scene = canopy.scene.name
-            with window.GUI.sub_window("Experiment", 0.015, 0.02, 0.28, 0.64) as gui:
+            with window.GUI.sub_window("Experiment", 0.015, 0.02, 0.33, 0.73) as gui:
                 gui.text(f"Implementation: {args.implementation}")
                 gui.text(f"Scene: {canopy.scene.name} | t = {canopy.time:.3f} s")
                 gui.text(f"Mesh: {len(canopy.positions)} vertices, {len(canopy.scene.triangles)} triangles")
@@ -132,7 +148,7 @@ def run_viewer(canopy, cls, args, recorder):
                     gui.text("Recorded playback")
                 else:
                     gui.text(f"dt = {args.dt:g} s")
-                gui.text("Pins: " + ", ".join(map(str, canopy.scene.pinned_indices)))
+                gui.text(("Attachments: " if tethered else "Pins: ") + ", ".join(map(str, canopy.scene.pinned_indices)))
                 if playback:
                     gui.text(f"Recorded wind: {canopy.scene.wind.up:g} m/s up")
                 else:
@@ -151,11 +167,16 @@ def run_viewer(canopy, cls, args, recorder):
                 if not playback and not args.initial_mesh and gui.button("Scene 2: bundled"):
                     reset_scene = "bundled"
                 wireframe = gui.checkbox("Wireframe", wireframe)
+                if hasattr(canopy, "last_vertex_motion"):
+                    gui.text(f"Max move: {1e3*canopy.last_vertex_motion:.4f} mm/substep")
+                    gui.text(f"CCD step fraction: {canopy.last_sweep_fraction:.4g}")
                 gui.text(f"Mean height: {row['mean_height_m']:.3f} m")
                 gui.text(f"Max |edge strain|: {100*row['max_abs_edge_strain']:.1f}%")
                 if not playback:
                     gui.text(f"Solver compute: {elapsed:.3f} s")
-                gui.text("Orange dots: fixed corners")
+                gui.text("Orange dots: skirt attachments" if tethered else "Orange dots: fixed corners")
+                if getattr(canopy, "opened_at", None) is not None:
+                    gui.text(f"90% footprint at {canopy.opened_at:.6f} s")
                 gui.text("Arrow: wind (length scaled for display)")
                 gui.text("Space: pause | R: reset | Esc: exit")
                 gui.text("Hold right mouse + WASD/QE: move camera")
@@ -185,9 +206,18 @@ def run_viewer(canopy, cls, args, recorder):
                     steps += 1
                     if steps % args.sample_every == 0:
                         recorder.record(canopy, elapsed)
+                    if deployment_finished(canopy, args):
+                        paused = True
+                        break
                 row = measure(canopy)
             vertices.from_numpy(canopy.positions.astype(np.float32))
-            pins.from_numpy(canopy.scene.pin_positions.astype(np.float32))
+            points = canopy.positions[canopy.scene.pinned_indices] if tethered else canopy.scene.pin_positions
+            pins.from_numpy(points.astype(np.float32))
+            if tethered:
+                endpoints = np.empty((2 * count, 3), dtype=np.float32)
+                endpoints[::2] = canopy.suspension_anchor
+                endpoints[1::2] = points
+                lines.from_numpy(endpoints)
             origin = np.array([-1.4, 0.4, 0.])
             tip = origin + 0.10*canopy.scene.wind.velocity(origin[None], canopy.time)[0]
             direction = tip-origin
@@ -208,6 +238,8 @@ def run_viewer(canopy, cls, args, recorder):
             render_scene.point_light(pos=(2, 5, 3), color=(1, 1, 1))
             render_scene.mesh(vertices, indices=indices, color=(0.3, 0.65, 0.9),
                               two_sided=True, show_wireframe=wireframe)
+            if tethered:
+                render_scene.lines(lines, width=2, color=(0.85, 0.85, 0.8))
             render_scene.particles(pins, radius=0.035, color=(1, 0.45, 0.1))
             render_scene.lines(grid, width=1, color=(0.3, 0.34, 0.39))
             render_scene.lines(wind_lines, width=4, color=(0.4, 1, 0.65))
@@ -243,10 +275,14 @@ def main():
     parser.add_argument("--gust", type=float, default=2., help="peak side gust speed in m/s")
     parser.add_argument("--gust-hz", type=float, default=0.35)
     parser.add_argument("--dt", type=float, default=1/240)
+    parser.add_argument("--shell-max-substep", type=float, help="maximum internal shell timestep in seconds")
     parser.add_argument("--steps-per-frame", type=int, default=4)
+    parser.add_argument("--start-paused", action="store_true", help="show the initial pose until Space or Resume")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--record-trajectory", help="save headless simulation poses to an NPZ for playback")
     parser.add_argument("--replay", help="play a recorded trajectory at simulation speed")
+    parser.add_argument("--continue-after-opening", action="store_true",
+                        help="record the 90%% opening time and continue the bundled simulation")
     parser.add_argument("--seconds", type=float, default=5., help="headless simulated duration")
     parser.add_argument("--csv", help="optional measurement CSV; also writes configuration JSON")
     parser.add_argument("--sample-every", type=int, default=24, help="simulation steps per CSV sample")
@@ -306,14 +342,21 @@ def main():
         if path:
             setattr(args, option, str(Path(path).resolve()))
             setattr(args, option+"_sha256", hashlib.sha256(Path(path).read_bytes()).hexdigest())
-    args.resolved_pins = scene.pinned_indices.tolist()
     cls = load_implementation(args.implementation)
+    if args.shell_max_substep is not None:
+        from canopy.shell import ShellCanopy
+        if not issubclass(cls, ShellCanopy):
+            parser.error("--shell-max-substep requires a shell implementation")
+        if not math.isfinite(args.shell_max_substep) or args.shell_max_substep <= 0:
+            parser.error("--shell-max-substep must be finite and positive")
+        cls = partial(cls, max_substep=args.shell_max_substep)
     # Initialize before constructing custom solvers so they can allocate fields.
     # The pure NumPy reference needs no Taichi runtime in headless mode.
     if not args.headless or args.implementation != "reference":
         import taichi as ti
         ti.init(arch=getattr(ti, args.backend))
     canopy = cls(scene)
+    args.resolved_pins = canopy.scene.pinned_indices.tolist()
     recorder = Recorder(args.csv, args)
     try:
         if args.headless:

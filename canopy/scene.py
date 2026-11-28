@@ -54,12 +54,13 @@ class Scene:
             np.add.at(masses, self.triangles[:, k], areas * self.material.surface_density / 3)
         return masses
 
-    def external_forces(self, positions, velocities, time):
+    def external_forces(self, positions, velocities, time, *, pressure_difference=0.):
         """Gravity and two-sided normal pressure drag, returned in newtons.
 
         Evaluate on current triangles using air velocity relative to cloth.
         This deliberately omits lift, occlusion, and fluid coupling.
-        Degenerate triangles contribute zero aerodynamic force.
+        An optional signed inside/outside pressure difference (Pa) acts along
+        each triangle normal. Degenerate triangles contribute zero force.
         """
         p = positions[self.triangles]
         cross = np.cross(p[:, 1]-p[:, 0], p[:, 2]-p[:, 0])
@@ -69,6 +70,8 @@ class Scene:
         normal_speed = np.sum(relative * normals, axis=1)
         pressure = (0.5 * self.material.air_density * self.material.drag_coefficient
                     * 0.5 * twice_area * normal_speed * np.abs(normal_speed))
+        if pressure_difference:
+            pressure += pressure_difference * 0.5 * twice_area
         triangle_forces = pressure[:, None] * normals
         forces = self.masses[:, None] * self.gravity
         for k in range(3):
