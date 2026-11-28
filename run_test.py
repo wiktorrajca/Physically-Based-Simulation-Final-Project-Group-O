@@ -7,8 +7,22 @@ import json
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
+
 from canopy import Canopy, Wind, make_scene
 from canopy.metrics import measure
+
+
+def _sphere_mesh(radius):
+    vertices = radius * np.array([
+        [1., 0., 0.], [-1., 0., 0.], [0., 1., 0.],
+        [0., -1., 0.], [0., 0., 1.], [0., 0., -1.],
+    ])
+    triangles = np.array([
+        [0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
+        [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5],
+    ], dtype=np.int64)
+    return vertices, triangles
 
 
 def scene_from_args(args, name=None, wind=None):
@@ -65,10 +79,12 @@ def run_headless(canopy, args, recorder):
 
     rigid_world = RigidBodyWorld(canopy.scene.gravity) if args.rigid_bodies else None
     if rigid_world:
-        rigid_world.add(RigidBody(position=[-0.25, 3.2, 0.], velocity=[0.0, -0.2, 0.0],
-                                  radius=0.12, restitution=0.45))
-        rigid_world.add(RigidBody(position=[0.30, 3.8, 0.15], velocity=[-0.15, -0.35, 0.05],
-                                  radius=0.10, restitution=0.45))
+        vertices, triangles = _sphere_mesh(0.12)
+        rigid_world.add(RigidBody(vertices, triangles, position=[-0.25, 3.2, 0.],
+                                  velocity=[0.0, -0.2, 0.0], restitution=0.45))
+        vertices, triangles = _sphere_mesh(0.10)
+        rigid_world.add(RigidBody(vertices, triangles, position=[0.30, 3.8, 0.15],
+                                  velocity=[-0.15, -0.35, 0.05], restitution=0.45))
     elapsed = 0.
     row = recorder.record(canopy, elapsed)
     steps = 0
@@ -81,9 +97,8 @@ def run_headless(canopy, args, recorder):
             for body in rigid_world.bodies:
                 body.resolve_mesh(canopy.positions, canopy.scene.triangles,
                                   canopy.velocities)
-                radius = body.bounding_sphere_radius()
-                if body.position[1] < radius:
-                    body.position[1] = radius
+                if body.minimum_height() < 0:
+                    body.position[1] -= body.minimum_height()
                     if body.velocity[1] < 0:
                         body.velocity[1] *= -body.restitution
         elapsed += perf_counter()-start
@@ -95,7 +110,6 @@ def run_headless(canopy, args, recorder):
 
 def run_viewer(canopy, cls, args, recorder):
     # Keep headless runs independent of graphics and Taichi initialization.
-    import numpy as np
     import taichi as ti
     from canopy.rigidbody import RigidBody, RigidBodyWorld
 
@@ -122,10 +136,12 @@ def run_viewer(canopy, cls, args, recorder):
 
     def make_rigid_world():
         world = RigidBodyWorld(canopy.scene.gravity)
-        world.add(RigidBody(position=[-0.25, 3.2, 0.], velocity=[0.0, -0.2, 0.0],
-                            radius=0.12, restitution=0.45))
-        world.add(RigidBody(position=[0.30, 3.8, 0.15], velocity=[-0.15, -0.35, 0.05],
-                            radius=0.10, restitution=0.45))
+        vertices, triangles = _sphere_mesh(0.12)
+        world.add(RigidBody(vertices, triangles, position=[-0.25, 3.2, 0.],
+                            velocity=[0.0, -0.2, 0.0], restitution=0.45))
+        vertices, triangles = _sphere_mesh(0.10)
+        world.add(RigidBody(vertices, triangles, position=[0.30, 3.8, 0.15],
+                            velocity=[-0.15, -0.35, 0.05], restitution=0.45))
         return world
 
     rigid_world = make_rigid_world() if args.rigid_bodies else None
@@ -170,7 +186,7 @@ def run_viewer(canopy, cls, args, recorder):
                 gui.text(f"Solver compute: {elapsed:.3f} s")
                 gui.text("Orange dots: fixed corners")
                 if args.rigid_bodies:
-                    gui.text("Rigid bodies: 2 falling spheres")
+                    gui.text("Rigid bodies: 2 falling triangle meshes")
                 gui.text("Arrow: wind (length scaled for display)")
                 gui.text("Space: pause | R: reset | Esc: exit")
                 gui.text("Hold right mouse + WASD/QE: move camera")
@@ -191,9 +207,8 @@ def run_viewer(canopy, cls, args, recorder):
                         for body in rigid_world.bodies:
                             body.resolve_mesh(canopy.positions, canopy.scene.triangles,
                                               canopy.velocities)
-                            radius = body.bounding_sphere_radius()
-                            if body.position[1] < radius:
-                                body.position[1] = radius
+                            if body.minimum_height() < 0:
+                                body.position[1] -= body.minimum_height()
                                 if body.velocity[1] < 0:
                                     body.velocity[1] *= -body.restitution
                     elapsed += perf_counter()-start
@@ -270,7 +285,7 @@ def main():
     parser.add_argument("--frames", type=int, default=0, help="close viewer after N frames (0: unlimited)")
     parser.add_argument("--screenshot", help="save last viewer frame; requires --frames")
     parser.add_argument("--rigid-bodies", action="store_true",
-                        help="add two falling spheres and test canopy/rigid-body collisions")
+                        help="add two falling mesh bodies and test canopy collisions")
     args = parser.parse_args()
     import math
     for name in ("dt", "seconds", "size", "mesh_scale"):

@@ -61,17 +61,66 @@ def rotation_matrix(q):
     ])
 
 
+def _closest_point_on_triangle(point, a, b, c):
+    ab, ac, ap = b-a, c-a, point-a
+    d1, d2 = np.dot(ab, ap), np.dot(ac, ap)
+    if d1 <= 0 and d2 <= 0:
+        return a
+
+    bp = point-b
+    d3, d4 = np.dot(ab, bp), np.dot(ac, bp)
+    if d3 >= 0 and d4 <= d3:
+        return b
+
+    vc = d1*d4-d3*d2
+    if vc <= 0 and d1 >= 0 and d3 <= 0:
+        return a + (d1/(d1-d3))*ab
+
+    cp = point-c
+    d5, d6 = np.dot(ab, cp), np.dot(ac, cp)
+    if d6 >= 0 and d5 <= d6:
+        return c
+
+    vb = d5*d2-d1*d6
+    if vb <= 0 and d2 >= 0 and d6 <= 0:
+        return a + (d2/(d2-d6))*ac
+
+    va = d3*d6-d5*d4
+    if va <= 0 and d4-d3 >= 0 and d5-d6 >= 0:
+        return b + ((d4-d3)/((d4-d3)+(d5-d6)))*(c-b)
+
+    denom = 1/(va+vb+vc)
+    return a + ab*(vb*denom) + ac*(vc*denom)
+
+
+def _segment_intersects_triangle(start, end, a, b, c):
+    direction = end-start
+    edge1, edge2 = b-a, c-a
+    p = np.cross(direction, edge2)
+    determinant = np.dot(edge1, p)
+    if abs(determinant) < 1e-12:
+        return False
+    inverse = 1/determinant
+    offset = start-a
+    u = np.dot(offset, p)*inverse
+    if u < 0 or u > 1:
+        return False
+    q = np.cross(offset, edge1)
+    v = np.dot(direction, q)*inverse
+    return v >= 0 and u+v <= 1 and 0 <= np.dot(edge2, q)*inverse <= 1
+
+
 class RigidBody:
-    """A dynamic 3D rigid body with sphere or box collision geometry.
+    """A dynamic 3D rigid body with a triangle-mesh collider.
 
     Positions and velocities use metres and metres/second. The orientation is
-    stored as a unit quaternion ``[w, x, y, z]``.
+    stored as a unit quaternion ``[w, x, y, z]``. Collider vertices are in the
+    body's local coordinates and triangles contain zero-based vertex indices.
     """
 
-    def __init__(self, position=None, velocity=None, mass=1.0, inertia=None,
-                 orientation=None, angular_velocity=None, shape="sphere",
-                 size=None, radius=None, restitution=0.3, friction=0.5,
-                 is_static=False, gravity=None):
+    def __init__(self, vertices, triangles, position=None, velocity=None,
+                 mass=1.0, inertia=None, orientation=None, angular_velocity=None,
+                 restitution=0.3, friction=0.5, is_static=False, gravity=None):
         self.position = _vector([0., 0., 0.] if position is None else position, "position")
         self.velocity = _vector([0., 0., 0.] if velocity is None else velocity, "velocity")
         self.orientation = _quaternion([1., 0., 0., 0.] if orientation is None else orientation)
@@ -86,32 +135,33 @@ class RigidBody:
         self.inverse_mass = 0.0 if is_static else 1.0 / mass
         self.is_static = bool(is_static)
 
-        self.shape = str(shape).lower()
-        if self.shape not in ("sphere", "box"):
-            raise ValueError("shape must be 'sphere' or 'box'")
-
-        if radius is not None:
-            if size is not None:
-                raise ValueError("Specify radius or size, not both")
-            size = [2*radius, 2*radius, 2*radius]
-        if size is None:
-            size = [1., 1., 1.] if self.shape == "box" else [1., 1., 1.]
-        size = np.asarray(size, dtype=np.float64)
-        if size.shape not in ((3,),) or not np.isfinite(size).all() or np.any(size <= 0):
-            raise ValueError("size must contain three finite positive values")
-        self.size = size.copy()
+        vertices = np.asarray(vertices, dtype=np.float64)
+        triangles = np.asarray(triangles)
+        if (vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 3
+                or not np.isfinite(vertices).all()):
+            raise ValueError("vertices must be a finite array with shape (N, 3), N >= 3")
+        if (triangles.ndim != 2 or triangles.shape[1] != 3 or len(triangles) < 1
+                or not np.issubdtype(triangles.dtype, np.integer)):
+            raise ValueError("triangles must be an integer array with shape (T, 3), T >= 1")
+        if np.any(triangles < 0) or np.any(triangles >= len(vertices)):
+            raise ValueError("triangle indices must refer to vertices")
+        if np.any(np.linalg.norm(
+                np.cross(vertices[triangles[:, 1]]-vertices[triangles[:, 0]],
+                         vertices[triangles[:, 2]]-vertices[triangles[:, 0]]),
+                axis=1) < 1e-12):
+            raise ValueError("triangles must not be degenerate")
+        self.mesh_vertices = vertices.copy()
+        self.mesh_triangles = triangles.astype(np.int64, copy=True)
 
         if inertia is None:
-            if self.shape == "sphere":
-                r = float(size.min()/2)
-                inertia = np.eye(3) * (0.4 * inertia_mass * r*r)
-            else:
-                h = size / 2
-                inertia = np.diag([
-                    inertia_mass*(h[1]**2 + h[2]**2)/3,
-                    inertia_mass*(h[0]**2 + h[2]**2)/3,
-                    inertia_mass*(h[0]**2 + h[1]**2)/3,
-                ])
+            dimensions = np.ptp(vertices, axis=0)
+            dimensions = np.maximum(dimensions, 1e-6)
+            h = dimensions/2
+            inertia = np.diag([
+                inertia_mass*(h[1]**2 + h[2]**2)/3,
+                inertia_mass*(h[0]**2 + h[2]**2)/3,
+                inertia_mass*(h[0]**2 + h[1]**2)/3,
+            ])
         inertia = np.asarray(inertia, dtype=np.float64)
         if inertia.shape == (3,):
             inertia = np.diag(inertia)
@@ -212,69 +262,69 @@ class RigidBody:
     integrate = step
 
     def support_points(self):
-        if self.shape == "sphere":
-            return self.position[None, :].copy()
-        r = rotation_matrix(self.orientation)
-        offsets = np.array([[sx, sy, sz] for sx in (-1, 1)
-                            for sy in (-1, 1) for sz in (-1, 1)])
-        return self.position + (offsets * (self.size/2)) @ r.T
+        return self.world_vertices()
+
+    def world_vertices(self):
+        """Return the collider vertices transformed into world coordinates."""
+        return self.position + self.mesh_vertices @ rotation_matrix(self.orientation).T
 
     def bounding_sphere_radius(self):
-        if self.shape == "sphere":
-            return float(self.size.min()/2)
-        return float(np.linalg.norm(self.size/2))
+        return float(np.linalg.norm(self.mesh_vertices, axis=1).max())
+
+    def minimum_height(self):
+        return float(self.world_vertices()[:, 1].min())
 
     def collides_with(self, other):
         if not isinstance(other, RigidBody):
             raise TypeError("other must be a RigidBody")
-        if self.shape == "sphere" and other.shape == "sphere":
-            delta = other.position - self.position
-            radii = self.bounding_sphere_radius() + other.bounding_sphere_radius()
-            return np.dot(delta, delta) <= radii*radii
-        if self.shape == "sphere" or other.shape == "sphere":
-            sphere = self if self.shape == "sphere" else other
-            box = other if sphere is self else self
-            local = rotation_matrix(box.orientation).T.dot(sphere.position - box.position)
-            closest = np.clip(local, -box.size/2, box.size/2)
-            closest_world = box.position + rotation_matrix(box.orientation).dot(closest)
-            radius = sphere.bounding_sphere_radius()
-            return np.dot(sphere.position-closest_world, sphere.position-closest_world) <= radius*radius
-        # A conservative AABB test is used for rotated boxes.  The more
-        # expensive SAT/feature algorithm can be added without changing this API.
-        a = np.abs(rotation_matrix(self.orientation)) .dot(self.size/2)
-        b = np.abs(rotation_matrix(other.orientation)) .dot(other.size/2)
-        delta = np.abs(other.position-self.position)
-        return np.all(delta <= a+b)
+        self_vertices, other_vertices = self.world_vertices(), other.world_vertices()
+        if (np.any(self_vertices.max(axis=0) < other_vertices.min(axis=0)-1e-8)
+                or np.any(other_vertices.max(axis=0) < self_vertices.min(axis=0)-1e-8)):
+            return False
+
+        self_triangles = self_vertices[self.mesh_triangles]
+        other_triangles = other_vertices[other.mesh_triangles]
+        self_min, self_max = self_triangles.min(axis=1), self_triangles.max(axis=1)
+        other_min, other_max = other_triangles.min(axis=1), other_triangles.max(axis=1)
+        for triangle in self_triangles:
+            triangle_min, triangle_max = triangle.min(axis=0), triangle.max(axis=0)
+            candidates = np.flatnonzero(np.all(
+                (triangle_max >= other_min-1e-8)
+                & (triangle_min <= other_max+1e-8), axis=1))
+            for a, b, c in other_triangles[candidates]:
+                if any(np.linalg.norm(vertex-_closest_point_on_triangle(vertex, a, b, c)) < 1e-8
+                       for vertex in triangle):
+                    return True
+                if any(_segment_intersects_triangle(triangle[i], triangle[(i+1) % 3], a, b, c)
+                       for i in range(3)):
+                    return True
+        for triangle in other_triangles:
+            triangle_min, triangle_max = triangle.min(axis=0), triangle.max(axis=0)
+            candidates = np.flatnonzero(np.all(
+                (triangle_max >= self_min-1e-8)
+                & (triangle_min <= self_max+1e-8), axis=1))
+            for a, b, c in self_triangles[candidates]:
+                if any(np.linalg.norm(vertex-_closest_point_on_triangle(vertex, a, b, c)) < 1e-8
+                       for vertex in triangle):
+                    return True
+                if any(_segment_intersects_triangle(triangle[i], triangle[(i+1) % 3], a, b, c)
+                       for i in range(3)):
+                    return True
+        return False
 
     def resolve_collision(self, other):
         if not self.collides_with(other):
             return False
 
-        normal = None
-        penetration = 0.0
-        if self.shape == "sphere" and other.shape == "sphere":
-            delta = other.position-self.position
-            distance = np.linalg.norm(delta)
-            radii = self.bounding_sphere_radius()+other.bounding_sphere_radius()
-            normal = np.array([1., 0., 0.] if distance < 1e-12 else delta/distance)
-            penetration = radii-distance
-        elif self.shape == "sphere" or other.shape == "sphere":
-            sphere = self if self.shape == "sphere" else other
-            box = other if sphere is self else self
-            local = rotation_matrix(box.orientation).T.dot(sphere.position-box.position)
-            closest = np.clip(local, -box.size/2, box.size/2)
-            closest_world = box.position+rotation_matrix(box.orientation).dot(closest)
-            delta = sphere.position-closest_world
-            distance = np.linalg.norm(delta)
-            normal = (np.array([1., 0., 0.] if distance < 1e-12
-                               else delta/distance))
-            penetration = sphere.bounding_sphere_radius()-distance
-        else:
-            delta = other.position-self.position
-            distance = np.linalg.norm(delta)
-            normal = (np.array([1., 0., 0.] if distance < 1e-12
-                               else delta/distance))
-            penetration = 0.05
+        self_vertices, other_vertices = self.world_vertices(), other.world_vertices()
+        self_min, self_max = self_vertices.min(axis=0), self_vertices.max(axis=0)
+        other_min, other_max = other_vertices.min(axis=0), other_vertices.max(axis=0)
+        overlap = np.minimum(self_max, other_max)-np.maximum(self_min, other_min)
+        axis = int(np.argmin(overlap))
+        direction = other.position-self.position
+        normal = np.zeros(3)
+        normal[axis] = 1. if direction[axis] >= 0 else -1.
+        penetration = max(float(overlap[axis]), 0.)
 
         inv_a, inv_b = self.inverse_mass, other.inverse_mass
         inv_sum = inv_a+inv_b
@@ -307,62 +357,87 @@ class RigidBody:
         """Resolve collisions between this body and a triangle mesh."""
         vertices = np.asarray(vertices, dtype=np.float64)
         triangles = np.asarray(triangles)
-        if vertices.ndim != 2 or vertices.shape[1] != 3:
-            raise ValueError("vertices must have shape (N, 3)")
-        if triangles.ndim != 2 or triangles.shape[1] != 3:
-            raise ValueError("triangles must have shape (T, 3)")
+        if (vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 3
+                or not np.isfinite(vertices).all()):
+            raise ValueError("vertices must be a finite array with shape (N, 3), N >= 3")
+        if (triangles.ndim != 2 or triangles.shape[1] != 3 or len(triangles) < 1
+                or not np.issubdtype(triangles.dtype, np.integer)
+                or np.any(triangles < 0) or np.any(triangles >= len(vertices))):
+            raise ValueError("triangles must be an integer array with valid indices and shape (T, 3)")
+        if np.any(np.linalg.norm(
+                np.cross(vertices[triangles[:, 1]]-vertices[triangles[:, 0]],
+                         vertices[triangles[:, 2]]-vertices[triangles[:, 0]]),
+                axis=1) < 1e-12):
+            raise ValueError("triangles must not be degenerate")
+        if velocities is not None:
+            velocities = np.asarray(velocities, dtype=np.float64)
+            if velocities.shape != vertices.shape or not np.isfinite(velocities).all():
+                raise ValueError("velocities must be a finite array matching vertices")
         if self.is_static:
             return False
 
         tri_vertices = vertices[triangles]
-        if self.shape == "sphere":
-            radius = self.bounding_sphere_radius()
-            points = self.position[None, :]
-        else:
-            points = self.support_points()
-
+        triangle_min = tri_vertices.min(axis=1)
+        triangle_max = tri_vertices.max(axis=1)
+        body_vertices = self.world_vertices()
+        body_triangles = body_vertices[self.mesh_triangles]
+        collision_margin = 0.002
         collided = False
-        for point in points:
-            for i, (a, b, c) in enumerate(tri_vertices):
-                ab, ac = b-a, c-a
-                aa, ap = np.dot(ab, ab), np.dot(ac, ac)
-                bb, bc = np.dot(ab, ac), np.dot(point-a, ab)
-                cc, cp = np.dot(ac, ac), np.dot(point-a, ac)
-                denom = aa*cc-bb*bb
-                s = (bc*cc-bb*cp)/denom if abs(denom) > 1e-12 else 0
-                t = (aa*cp-bb*bc)/denom if abs(denom) > 1e-12 else 0
-                if s < 0 or t < 0 or s+t > 1:
-                    continue
-                closest = a+s*ab+t*ac
+        contacts = []
+        for point in body_vertices:
+            candidates = np.flatnonzero(np.all(
+                (point >= triangle_min-collision_margin)
+                & (point <= triangle_max+collision_margin), axis=1))
+            for i in candidates:
+                a, b, c = tri_vertices[i]
+                closest = _closest_point_on_triangle(point, a, b, c)
                 delta = point-closest
                 distance = np.linalg.norm(delta)
-                distance_limit = radius if self.shape == "sphere" else 0
-                if distance <= distance_limit:
-                    normal = np.cross(ab, ac)
-                    normal_length = np.linalg.norm(normal)
-                    if normal_length < 1e-12:
-                        continue
-                    normal /= normal_length
-                    if np.dot(delta, normal) < 0:
-                        normal = -normal
-                    penetration = radius-distance if self.shape == "sphere" else 0.002
-                    if penetration < 1e-8 and self.shape == "sphere":
-                        continue
-                    self.position += normal*penetration
-                    if velocities is not None:
-                        normal_velocity = np.dot(normal, self.velocity)
-                        cloth_velocity = np.zeros(3)
-                        if velocities.shape == vertices.shape:
-                            cloth_velocity = velocities[triangles[i]].mean(axis=0)
-                        relative = self.velocity-cloth_velocity
-                        normal_speed = np.dot(relative, normal)
-                        if normal_speed > 0:
-                            impulse = -(1+self.restitution)*normal_speed
-                            self.velocity -= normal*impulse
-                            velocities[triangles[i]] += normal*(impulse/3)
-                    elif np.dot(self.velocity, normal) > 0:
-                        self.velocity -= (1+self.restitution)*np.dot(self.velocity, normal)*normal
-                    collided = True
+                if distance <= collision_margin:
+                    contacts.append((delta, distance, a, b, c, i, point))
+        for body_triangle in body_triangles:
+            body_min, body_max = body_triangle.min(axis=0), body_triangle.max(axis=0)
+            candidates = np.flatnonzero(np.all(
+                (body_max >= triangle_min-1e-8)
+                & (body_min <= triangle_max+1e-8), axis=1))
+            for i in candidates:
+                a, b, c = tri_vertices[i]
+                if any(_segment_intersects_triangle(
+                        body_triangle[j], body_triangle[(j+1) % 3], a, b, c)
+                       for j in range(3)):
+                    point = body_triangle.mean(axis=0)
+                    contacts.append((np.zeros(3), 0., a, b, c, i, point))
+                    break
+
+        for delta, distance, a, b, c, triangle_index, point in contacts:
+            normal = np.cross(b-a, c-a)
+            normal_length = np.linalg.norm(normal)
+            if normal_length < 1e-12:
+                continue
+            normal /= normal_length
+            if np.linalg.norm(delta) > 1e-12:
+                if np.dot(delta, normal) < 0:
+                    normal = -normal
+                penetration = max(collision_margin-distance, 0.)
+            else:
+                side = np.dot(self.position-point, normal)
+                if side < 0 or (abs(side) < 1e-12 and np.dot(self.velocity, normal) > 0):
+                    normal = -normal
+                penetration = max(
+                    collision_margin,
+                    collision_margin-np.min((body_vertices-point).dot(normal)))
+            if penetration:
+                self.position += normal*penetration
+            cloth_velocity = velocities[triangles[triangle_index]].mean(axis=0) \
+                if velocities is not None else np.zeros(3)
+            relative = self.velocity-cloth_velocity
+            normal_speed = np.dot(relative, normal)
+            if normal_speed < 0:
+                impulse = -(1+self.restitution)*normal_speed
+                self.velocity += normal*impulse
+                if velocities is not None:
+                    velocities[triangles[triangle_index]] -= normal*(impulse/3)
+            collided = True
         return collided
 
     # A descriptive mesh API is useful to callers without exposing NumPy arrays.

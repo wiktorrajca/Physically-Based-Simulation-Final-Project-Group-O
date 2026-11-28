@@ -143,6 +143,19 @@ folds or prevent later self-intersection. It tests robustness and unfolding,
 not physically validated parachute inflation. Comparing the two scenes directly
 also changes the boundary conditions; compare implementations within each scene.
 
+### Rigid-body colliders
+
+Every `RigidBody` uses a triangle mesh collider. Pass local-space vertices and
+zero-based triangle indices as the first two arguments:
+
+```python
+body = RigidBody(vertices, triangles, position=[0, 1, 0])
+```
+
+Collision geometry is transformed by the body's position and orientation.
+Sphere and box collider parameters are not used; approximate those geometries
+with triangle meshes instead.
+
 The shared external load model includes constant gravity `(0, -9.81, 0)` and
 two-sided quadratic normal drag evaluated on current triangle areas. Air velocity
 is measured relative to cloth velocity. Each triangle's load is divided equally
