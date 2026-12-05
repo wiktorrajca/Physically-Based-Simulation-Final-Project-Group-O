@@ -81,3 +81,28 @@ class TestWindScene(unittest.TestCase):
         drop._shift_origin((18., -20., 2.))
         after, _, _ = drop.snapshot()
         np.testing.assert_allclose(after, before, atol=2e-6)
+
+    def test_crown_reinforcement_recovers_shape_after_release(self):
+        drop = DropScene(wind_strength=0.).drops[0]
+        rest = drop.rest_positions
+        moved = rest.copy()
+        moved[:20, 0] += 0.08
+        drop.pos_ti.from_numpy(moved.astype(np.float32))
+        drop._reinforce_crown()
+        np.testing.assert_array_equal(drop.pos_ti.to_numpy(), moved.astype(np.float32))
+        drop.opening[None] = 1.
+        drop._reinforce_crown()
+        reinforced = drop.pos_ti.to_numpy()
+        self.assertLess(np.linalg.norm(reinforced[:20] - rest[:20]), np.linalg.norm(moved[:20] - rest[:20]))
+
+    def test_opening_measure_separates_tilt_from_spread(self):
+        drop = DropScene(wind_strength=0.).drops[0]
+        rest = drop.rest_positions
+        # Rotate the rest shape by 60 degrees around Z without changing its area.
+        c, s = 0.5, np.sqrt(0.75)
+        rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+        mouth, vertical = drop.skirt_opening(rest @ rotation.T, np.zeros(3))
+        self.assertAlmostEqual(mouth, 1.)
+        self.assertAlmostEqual(vertical, 0.5)
+        mouth, _ = drop.skirt_opening(drop.packed_positions, np.zeros(3))
+        self.assertAlmostEqual(mouth, 0.04)

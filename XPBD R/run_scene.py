@@ -69,10 +69,9 @@ def run_headless(scene, seconds, record):
                 print(f"t = {scene.time:5.2f} s", flush=True)
                 for drop, (vertices, center, _) in zip(scene.drops, state):
                     wind = sample_air(tuple(center), scene.time, scene.wind_strength)
-                    canopy = vertices[:drop.body_start]
-                    width = max(np.ptp(canopy[:, 0]), np.ptp(canopy[:, 2]))
+                    mouth, vertical = drop.skirt_opening(vertices, center)
                     print(f"  {drop.spec.shape:6} y={center[1]:6.1f} m  "
-                          f"opening={drop.opening[None]:.0%}  width={width:.2f} m  "
+                          f"release={drop.opening[None]:.0%}  mouth={mouth:.0%}  upright={vertical:+.2f}  "
                           f"wind=({wind[0]:+.1f}, {wind[1]:+.1f}, {wind[2]:+.1f}) m/s", flush=True)
         if frame < n_frames:
             scene.step()

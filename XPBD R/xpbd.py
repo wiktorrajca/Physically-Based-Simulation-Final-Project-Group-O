@@ -478,6 +478,10 @@ class XPBDCloth:
         return 1.0
 
     @ti.func
+    def _surface_pressure(self):
+        return 0.0
+
+    @ti.func
     def _edge_target(self, edge):
         return self.edge_rest[edge]
 
@@ -508,6 +512,7 @@ class XPBDCloth:
             un = (air - vc).dot(n)
             k_eff = k if un < 0.0 else k * back_ratio
             out = (k_eff * A * ti.abs(un) * un * self._air_exposure()) * n
+            out += (A * self._surface_pressure()) * n
         return out
 
     @ti.kernel

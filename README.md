@@ -62,10 +62,13 @@ payload poses. Use `--wind-strength 0` for still air.
 The payloads spawn 193 m above the ground, moving sideways with the local air
 and starting at zero vertical speed. A pilot-chute drag model pulls on each
 packed canopy. The canopies open at staggered times as the fabric
-constraints transition to the deployed shape. A planar skirt can tilt with
-the suspension. It keeps the deformable dome above the lines, with extra
-dome height as the canopy inflates. Each set of lines transfers load through
-a common swivel, so payload rotation does not twist the lines around the body.
+constraints transition to the deployed shape. The shell branch's internal
+pressure approximation pushes outward as air enters the mouth. Its tapered
+crown reinforcement then helps the upper panels recover their sewn shape
+in the canopy's own frame. A planar skirt can tilt with the suspension and
+keeps the deformable dome above the lines. A common swivel keeps the lines
+clear of payload rotation. The viewer and headless report show the measured
+mouth area as a fraction of the fully open rest mesh area.
 The wind combines height-dependent shear and traveling gusts. Canopy triangles
 and payloads sample it at their own world positions on every substep, then
 use their relative air velocity to compute drag.

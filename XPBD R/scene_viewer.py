@@ -124,8 +124,9 @@ def view_scene(drop_scene, size):
         canvas.scene(scene)
         with window.GUI.sub_window("Parachute drop", 0.02, 0.025, 0.25, 0.28) as gui:
             gui.text(f"{drop_scene.time:.2f} s  |  {size:g} m scene")
-            for i, (drop, (_, center, _)) in enumerate(zip(drop_scene.drops, snapshot), start=1):
-                gui.text(f"{i} {drop.spec.shape}  {drop.spec.mass:g} kg  {center[1]:.1f} m")
+            for i, (drop, (vertices, center, _)) in enumerate(zip(drop_scene.drops, snapshot), start=1):
+                mouth, _ = drop.skirt_opening(vertices, center)
+                gui.text(f"{i} {drop.spec.shape}  {center[1]:.1f} m  mouth {mouth:.0%}")
             gui.text("0 overview   1-3 follow")
             gui.text("Space pause   R restart")
             if not overview:

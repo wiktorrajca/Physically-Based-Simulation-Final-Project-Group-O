@@ -39,6 +39,11 @@ class FallingPayload(XPBDCloth):
         canopy = vertices[canopy_nodes] * spec.canopy_scale
         canopy[:, 1] += 0.20 * spec.canopy_scale
         triangles = remapped.reshape(triangles.shape)
+        a, b, c = canopy[triangles].transpose(1, 0, 2)
+        self.outward_sign = float(np.sign(np.cross(b - a, c - a)[:, 1].sum()))
+        rest_skirt = canopy[SKIRT_START:] - canopy[SKIRT_START:].mean(axis=0)
+        self.skirt_area = float(0.5 * abs(np.cross(rest_skirt, np.roll(rest_skirt, -1, axis=0))[:, 1].sum()))
+        self.rest_skirt_spread = float(np.linalg.norm(rest_skirt))
 
         self.spec = spec
         self.wind_strength = float(wind_strength)
@@ -82,6 +87,26 @@ class FallingPayload(XPBDCloth):
         self.pilot_drag = ti.Vector.field(3, ti.f32, shape=())
         self.incoming_air = ti.Vector.field(3, ti.f32, shape=())
         self.opening = ti.field(ti.f32, shape=())
+        self.skirt_axis = ti.Vector.field(3, ti.f32, shape=())
+        self.pressure = ti.field(ti.f32, shape=())
+
+        height = canopy[:, 1] - rim_height
+        self.rest_rise = float(canopy[:RING_SIZE, 1].mean() - rim_height)
+        taper = np.clip((height / self.rest_rise - 0.50) / 0.27, 0., 1.)
+        crown = np.flatnonzero(taper > 0)
+        weight = taper[crown]**2 * (3.0 - 2.0 * taper[crown])
+        panel_mass = masses[crown] * weight
+        panel_mass /= panel_mass.sum()
+        rest_crown = canopy[crown] - panel_mass @ canopy[crown]
+        self.crown_count = len(crown)
+        self.crown_vertices = ti.field(ti.i32, shape=self.crown_count)
+        self.crown_vertices.from_numpy(crown.astype(np.int32))
+        self.crown_weights = ti.field(ti.f32, shape=self.crown_count)
+        self.crown_weights.from_numpy(weight.astype(np.float32))
+        self.crown_mass = ti.field(ti.f32, shape=self.crown_count)
+        self.crown_mass.from_numpy(panel_mass.astype(np.float32))
+        self.rest_crown = ti.Vector.field(3, ti.f32, shape=self.crown_count)
+        self.rest_crown.from_numpy(rest_crown.astype(np.float32))
 
         e = self.edges.to_numpy()
         h = self.hinges.to_numpy()[:self.num_hinges]
@@ -108,6 +133,8 @@ class FallingPayload(XPBDCloth):
         self.body_rotation[None] = np.eye(3, dtype=np.float32)
         self.body_center[None] = (0, 0, 0)
         self.opening[None] = 0
+        self.skirt_axis[None] = (0., 1., 0.)
+        self.pressure[None] = 0.
 
     @ti.func
     def _air_velocity(self, position, elapsed, uniform_wind):
@@ -122,6 +149,8 @@ class FallingPayload(XPBDCloth):
             body_velocity += BODY_SAMPLE_MASS_FRACTION * self.vel_ti[self.body_start + j]
         relative = self._air_velocity(self.body_center[None], elapsed, ti.Vector.zero(ti.f32, 3)) - body_velocity
         self.incoming_air[None] = relative
+        intake = ti.max(0.0, relative.dot(self.skirt_axis[None]))
+        self.pressure[None] = self.outward_sign * (0.5 * AIR_DENSITY * intake**2) * self.opening[None]
         speed = relative.norm()
         area_cd = 0.0
         if ti.static(self.is_sphere):
@@ -158,6 +187,10 @@ class FallingPayload(XPBDCloth):
     def _air_exposure(self):
         # Packed fabric presents less effective area while its layers overlap.
         return 0.10 + 0.90 * self.opening[None]
+
+    @ti.func
+    def _surface_pressure(self):
+        return self.pressure[None]
 
     @ti.func
     def _edge_target(self, edge):
@@ -198,7 +231,44 @@ class FallingPayload(XPBDCloth):
     def _project_payload(self, solve_ground):
         self._rigid_projection(self.ground_y, int(solve_ground))
         if solve_ground:
+            self._reinforce_crown()
             self._project_skirt_clearance(self.ground_y + self.thickness)
+
+    @ti.kernel
+    def _reinforce_crown(self):
+        # The shell branch's tapered crown panel, expressed as a local position
+        # correction. Fit a proper rotation so it can move with the fabric.
+        rim = ti.Vector.zero(ti.f32, 3)
+        vent = ti.Vector.zero(ti.f32, 3)
+        for j in range(RING_SIZE):
+            rim += self.pos_ti[SKIRT_START + j] / RING_SIZE
+            vent += self.pos_ti[j] / RING_SIZE
+        spread_sq = 0.0
+        for j in range(SKIRT_START, self.body_start):
+            spread_sq += (self.pos_ti[j] - rim).norm_sqr()
+        spread = ti.sqrt(spread_sq) / self.rest_skirt_spread
+        rise = (vent - rim).norm() / self.rest_rise
+        engage = ti.min((spread - 0.60) / 0.20, (rise - 0.85) / 0.25)
+        engage = self.opening[None] * ti.min(1.0, ti.max(0.0, engage))
+        if engage > 0.0:
+            center = ti.Vector.zero(ti.f32, 3)
+            for j in range(self.crown_count):
+                center += self.crown_mass[j] * self.pos_ti[self.crown_vertices[j]]
+            covariance = ti.Matrix.zero(ti.f32, 3, 3)
+            for j in range(self.crown_count):
+                p = self.pos_ti[self.crown_vertices[j]] - center
+                covariance += self.crown_mass[j] * p.outer_product(self.rest_crown[j])
+            u, _, v = ti.svd(covariance, ti.f32)
+            rotation = u @ v.transpose()
+            if rotation.determinant() < 0.0:
+                for j in ti.static(range(3)):
+                    u[j, 2] = -u[j, 2]
+                rotation = u @ v.transpose()
+            gain = 0.18 * engage**2 * (3.0 - 2.0 * engage)
+            for j in range(self.crown_count):
+                index = self.crown_vertices[j]
+                target = center + rotation @ self.rest_crown[j]
+                self.pos_ti[index] += gain * self.crown_weights[j] * (target - self.pos_ti[index])
 
     @ti.kernel
     def _project_skirt_clearance(self, floor: ti.f32):
@@ -213,6 +283,7 @@ class FallingPayload(XPBDCloth):
         axis = ti.Vector([0., 1., 0.])
         if distance > 1e-5:
             axis = offset / distance
+        self.skirt_axis[None] = axis
         # A plane beyond the body's support also separates it from the fabric.
         support = self.half_size[0]
         if ti.static(not self.is_sphere):
@@ -250,6 +321,16 @@ class FallingPayload(XPBDCloth):
         return (self.pos_ti.to_numpy() + origin,
                 self.body_center[None].to_numpy() + origin,
                 self.body_rotation[None].to_numpy())
+
+    def skirt_opening(self, vertices, center):
+        """Return mouth area relative to its rest area, and the axis's vertical component."""
+        skirt = vertices[SKIRT_START:self.body_start]
+        rim = skirt.mean(axis=0)
+        offset = skirt - rim
+        area_vector = 0.5 * np.cross(offset, np.roll(offset, -1, axis=0)).sum(axis=0)
+        axis = rim - center
+        axis /= max(np.linalg.norm(axis), 1e-8)
+        return abs(area_vector @ axis) / self.skirt_area, axis[1]
 
     def visible_tethers(self, vertices, center, rotation):
         segments = vertices[self.tethers].copy()
