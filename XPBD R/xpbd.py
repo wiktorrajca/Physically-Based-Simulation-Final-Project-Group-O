@@ -462,8 +462,35 @@ class XPBDCloth:
         return h & (HASH_SIZE - 1)
 
     @ti.func
+    def _air_velocity(self, position, elapsed, uniform_wind):
+        return uniform_wind
+
+    @ti.func
+    def _prepare_external_loads(self, elapsed):
+        pass
+
+    @ti.func
+    def _external_load(self, vertex):
+        return ti.Vector.zero(ti.f32, 3)
+
+    @ti.func
+    def _air_exposure(self):
+        return 1.0
+
+    @ti.func
+    def _edge_target(self, edge):
+        return self.edge_rest[edge]
+
+    @ti.func
+    def _hinge_target(self, hinge):
+        return self.hinge_phi[hinge]
+
+    def _project_payload(self, solve_ground):
+        pass
+
+    @ti.func
     def _tri_load(
-        self, t: ti.i32, wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32, back_ratio: ti.f32
+        self, t: ti.i32, wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32, back_ratio: ti.f32, elapsed: ti.f32
     ):
         a = self.tri_ti[t][0]
         b = self.tri_ti[t][1]
@@ -476,9 +503,11 @@ class XPBDCloth:
             n = cr / A2
             A = 0.5 * A2
             vc = (self.vel_ti[a] + self.vel_ti[b] + self.vel_ti[c]) / 3.0
-            un = (ti.Vector([wx, wy, wz]) - vc).dot(n)
+            center = (pa + self.pos_ti[b] + self.pos_ti[c]) / 3.0
+            air = self._air_velocity(center, elapsed, ti.Vector([wx, wy, wz]))
+            un = (air - vc).dot(n)
             k_eff = k if un < 0.0 else k * back_ratio
-            out = (k_eff * A * ti.abs(un) * un) * n
+            out = (k_eff * A * ti.abs(un) * un * self._air_exposure()) * n
         return out
 
     @ti.kernel
@@ -497,6 +526,7 @@ class XPBDCloth:
         gx: ti.f32,
         gy: ti.f32,
         gz: ti.f32,
+        elapsed: ti.f32,
     ):
         if do_recover == 1:
             for i in range(self.num_verts):
@@ -507,14 +537,15 @@ class XPBDCloth:
                         vr *= vmax / sr
                     self.vel_ti[i] = vr
 
+        self._prepare_external_loads(elapsed)
         for t in range(self.num_tris):
-            self.tri_force[t] = self._tri_load(t, wx, wy, wz, k, back_ratio) / 3.0
+            self.tri_force[t] = self._tri_load(t, wx, wy, wz, k, back_ratio, elapsed) / 3.0
 
         for i in range(self.num_verts):
             w = self.inv_ti[i]
             self.prev_ti[i] = self.pos_ti[i]
             if w > 0.0:
-                f = ti.Vector([gx, gy, gz]) * self.mass_ti[i]
+                f = ti.Vector([gx, gy, gz]) * self.mass_ti[i] + self._external_load(i)
                 for kk in range(self.vt_ptr[i], self.vt_ptr[i + 1]):
                     f += self.tri_force[self.vt_idx[kk]]
                 v = (self.vel_ti[i] + h * w * f) * damp
@@ -546,7 +577,7 @@ class XPBDCloth:
             d = self.pos_ti[i] - self.pos_ti[j]
             L = d.norm()
             if L > 1.0e-9:
-                C = L - self.edge_rest[e]
+                C = L - self._edge_target(e)
                 if self.edge_tension_only[e] == 0 or C > 0.0:
                     g = d / L
                     alpha = self.edge_comp[e] * inv_h2
@@ -572,7 +603,7 @@ class XPBDCloth:
             )
             if valid == 1:
                 wsum = w1 * g1.dot(g1) + w2 * g2.dot(g2) + w3 * g3.dot(g3) + w4 * g4.dot(g4)
-                C = phi - self.hinge_phi[b]
+                C = phi - self._hinge_target(b)
                 alpha_b = (bend_comp * self.hinge_geom[b]) * inv_h2
                 lam = self.hinge_lambda[b]
                 denom = wsum + alpha_b
@@ -1245,6 +1276,7 @@ class XPBDCloth:
                 gx,
                 gy,
                 gz,
+                self.time + s * h,
             )
 
             need_tri_hash = self.enable_self_collision or self.enable_untangling
@@ -1257,6 +1289,7 @@ class XPBDCloth:
 
             for it in range(self.iterations):
                 self._k_solve_cloth_iter(inv_h2, self.bending_compliance, max_bend_disp)
+                self._project_payload(False)
                 if self.enable_self_collision and (it == 0 or it == last_it):
                     self._k_vt_contact(self.thickness, inv_cell, self.friction)
                     if it == last_it and self.enable_ee_collision:
@@ -1268,6 +1301,7 @@ class XPBDCloth:
             self._k_env_collision(
                 self.thickness, self.ground_y, do_obs, cx, cy, cz, self.cube_half_extent
             )
+            self._project_payload(True)
 
         self._k_recover_and_pins(inv_h, self.max_velocity)
         self.time += float(dt)

@@ -41,6 +41,38 @@ horizontal displacement along the wind axis. A small late speed change in still
 air indicates the descent is settling. Use `--seconds` and `--height` together
 for longer drops. Pass `--help` for canopy scale, payload mass, and air settings.
 
+## Wind scene with three deploying parachutes
+
+```sh
+python "XPBD R/run_scene.py"
+python "XPBD R/run_scene.py" --headless --seconds 8 --record fleet.npz
+```
+
+The viewer follows one parachute at a time. Press `0` to see the 200 m scene
+and its sampled wind arrows, `1` through `3` to follow a payload, `Space` to
+pause, or `R` to restart. The headless command records world-space mesh and
+payload poses. Use `--wind-strength 0` for still air.
+
+| Payload | Dimensions | Mass | Canopy scale |
+| --- | --- | --- | --- |
+| Cube | 0.32 m per side | 0.18 kg | 0.75× |
+| Rectangular box | 0.58 × 0.25 × 0.37 m | 0.38 kg | 1.00× |
+| Sphere | 0.42 m diameter | 0.34 kg | 1.25× |
+
+The payloads spawn 193 m above the ground, moving sideways with the local air
+and starting at zero vertical speed. A pilot-chute drag model pulls on each
+packed canopy. The canopies open at staggered times as the fabric
+constraints transition to the deployed shape. An airflow-dependent dome-height
+constraint approximates internal inflation. The suspension lines transfer
+load to the rotating rigid payloads.
+The wind combines height-dependent shear and traveling gusts. Canopy triangles
+and payloads sample it at their own world positions on every substep, then
+use their relative air velocity to compute drag.
+
+The scene bounds serve as a visual reference and allow free drift. Each
+canopy handles its own self-contact, and each assembly collides with the
+ground. Separate assemblies can pass through each other.
+
 ## Shared canopy experiments
 
 Start the interactive 3D viewer from this directory:
