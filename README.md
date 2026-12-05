@@ -19,6 +19,28 @@ If `.venv` already exists, activate it with `source .venv/bin/activate`.
 Select `.venv/bin/python` as the interpreter in your editor.
 Run `deactivate` to leave the environment.
 
+## Full XPBD descent experiment
+
+Run the headless drop with Apoorv's standalone solver. Each run releases two
+sizes of the deployed 24-gore canopy from rest, each carrying the same 0.25 kg
+point payload. Straight, massless tethers run from the original skirt
+attachment points to the payload and transmit tension. The drop uses a
+stiffer bending setting than the deployment viewer to help hold the deployed
+shape. Air density is constant and still air is the default. The solver
+calculates drag from the air velocity relative to each fabric triangle.
+
+```sh
+python "XPBD R/run_descent.py"
+python "XPBD R/run_descent.py" --wind-x 3
+python "XPBD R/run_descent.py" --wind-x 3 --gust 1 --gust-hz 0.5
+```
+
+The report gives each payload's mean downward speed over the final quarter of
+the run, the speed change between the two halves of that interval, and its
+horizontal displacement along the wind axis. A small late speed change in still
+air indicates the descent is settling. Use `--seconds` and `--height` together
+for longer drops. Pass `--help` for canopy scale, payload mass, and air settings.
+
 ## Shared canopy experiments
 
 Start the interactive 3D viewer from this directory:
