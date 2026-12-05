@@ -52,7 +52,7 @@ class DropScene:
 
 def run_headless(scene, seconds, record):
     n_frames = round(seconds / DT)
-    times, positions, centers, rotations = [], [], [], []
+    times, positions, centers, rotations, tether_segments = [], [], [], [], []
     print(f"{SCENE_SIZE:g} m scene | wind strength {scene.wind_strength:g}")
     for frame in range(n_frames + 1):
         if frame % 60 == 0 or frame == n_frames or (record and frame % 4 == 0):
@@ -64,6 +64,7 @@ def run_headless(scene, seconds, record):
                 positions.append([parts[0] for parts in state])
                 centers.append([parts[1] for parts in state])
                 rotations.append([parts[2] for parts in state])
+                tether_segments.append([drop.visible_tethers(*pose) for drop, pose in zip(scene.drops, state)])
             if frame % 60 == 0 or frame == n_frames:
                 print(f"t = {scene.time:5.2f} s", flush=True)
                 for drop, (vertices, center, _) in zip(scene.drops, state):
@@ -83,6 +84,7 @@ def run_headless(scene, seconds, record):
                 output, time=times, vertices=positions, centers=centers, rotations=rotations,
                 triangles=scene.drops[0].triangles,
                 tethers=[drop.tethers for drop in scene.drops],
+                tether_segments=tether_segments,
                 shapes=[drop.spec.shape for drop in scene.drops],
                 dimensions=[drop.spec.dimensions for drop in scene.drops],
                 masses=[drop.spec.mass for drop in scene.drops],

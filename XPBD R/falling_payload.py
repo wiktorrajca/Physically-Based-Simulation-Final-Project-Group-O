@@ -12,6 +12,12 @@ from run_all import compute_vertex_masses
 from xpbd import XPBDCloth, signed_dihedral_numpy
 
 
+RING_SIZE = 120
+SKIRT_START = 20 * RING_SIZE
+SWIVEL_MASS_FRACTION = 0.10
+BODY_SAMPLE_MASS_FRACTION = (1.0 - SWIVEL_MASS_FRACTION) / 8.0
+
+
 @dataclass(frozen=True)
 class DropSpec:
     shape: str
@@ -37,20 +43,22 @@ class FallingPayload(XPBDCloth):
         self.spec = spec
         self.wind_strength = float(wind_strength)
         self.body_start = len(canopy)
+        self.swivel = self.body_start + 8
         self.is_sphere = spec.shape == "sphere"
         self.half_size = tuple(d / 2.0 for d in spec.dimensions)
-        # Eight equal masses match the homogeneous body's principal inertias.
-        # The visible shape and its ground support use the full dimensions.
+        # Interior mass samples reproduce the homogeneous body's principal
+        # inertias. A center-of-mass swivel carries suspension load without
+        # winding the lines around the body when the body rotates.
         signs = np.array(list(product((-1, 1), repeat=3)))
-        body_points = signs * self.half_size / math.sqrt(5 if self.is_sphere else 3)
-        upper = np.flatnonzero(signs[:, 1] > 0)
-        delta = canopy[skirt, None, :] - body_points[upper]
-        anchors = upper[np.argmin(np.sum(delta**2, axis=2), axis=1)]
-        self.tethers = np.column_stack((skirt, self.body_start + anchors)).astype(np.int32)
-        rest = np.vstack((canopy, body_points))
+        inertia_scale = math.sqrt((5 if self.is_sphere else 3) * (1.0 - SWIVEL_MASS_FRACTION))
+        body_points = signs * self.half_size / inertia_scale
+        self.tethers = np.column_stack((skirt, np.full(len(skirt), self.swivel))).astype(np.int32)
+        rest = np.vstack((canopy, body_points, np.zeros((1, 3))))
         packed = rest.copy()
         packed[:self.body_start, ::2] *= 0.20
-        masses = np.append(compute_vertex_masses(canopy, triangles), np.full(8, spec.mass / 8))
+        masses = np.concatenate((compute_vertex_masses(canopy, triangles),
+                                 np.full(8, spec.mass * BODY_SAMPLE_MASS_FRACTION),
+                                 [spec.mass * SWIVEL_MASS_FRACTION]))
 
         super().__init__(
             rest, packed, triangles, masses, np.empty(0, dtype=np.int64),
@@ -64,6 +72,9 @@ class FallingPayload(XPBDCloth):
         self.packed_positions = packed
         self.body_points = ti.Vector.field(3, ti.f32, shape=8)
         self.body_points.from_numpy(body_points.astype(np.float32))
+        self.dome_depth = ti.field(ti.f32, shape=self.body_start)
+        rim_height = canopy[SKIRT_START:, 1].mean()
+        self.dome_depth.from_numpy(np.maximum(0, canopy[:, 1] - rim_height).astype(np.float32))
         self.body_rotation = ti.Matrix.field(3, 3, ti.f32, shape=())
         self.body_center = ti.Vector.field(3, ti.f32, shape=())
         self.origin = ti.Vector.field(3, ti.f32, shape=())
@@ -106,9 +117,9 @@ class FallingPayload(XPBDCloth):
     def _prepare_external_loads(self, elapsed):
         u = ti.min(1.0, ti.max(0.0, (elapsed - self.spec.release) / self.spec.opening_seconds))
         self.opening[None] = u * u * (3.0 - 2.0 * u)
-        body_velocity = ti.Vector.zero(ti.f32, 3)
+        body_velocity = SWIVEL_MASS_FRACTION * self.vel_ti[self.swivel]
         for j in ti.static(range(8)):
-            body_velocity += self.vel_ti[self.body_start + j] / 8.0
+            body_velocity += BODY_SAMPLE_MASS_FRACTION * self.vel_ti[self.body_start + j]
         relative = self._air_velocity(self.body_center[None], elapsed, ti.Vector.zero(ti.f32, 3)) - body_velocity
         self.incoming_air[None] = relative
         speed = relative.norm()
@@ -119,25 +130,27 @@ class FallingPayload(XPBDCloth):
             hx, hy, hz = self.half_size
             local = ti.abs(self.body_rotation[None].transpose() @ relative) / ti.max(speed, 1e-6)
             area_cd = 1.05 * 4.0 * (hy * hz * local.x + hx * hz * local.y + hx * hy * local.z)
-        self.body_drag[None] = (0.5 * AIR_DENSITY * area_cd * speed / 8.0) * relative
+        self.body_drag[None] = (0.5 * AIR_DENSITY * area_cd * speed) * relative
 
         # A pilot chute pulls at the crown while the main canopy is packed.
         # The main canopy takes most of the load once it has opened.
         crown = ti.Vector.zero(ti.f32, 3)
         crown_velocity = ti.Vector.zero(ti.f32, 3)
-        for j in range(120):
-            crown += self.pos_ti[j] / 120.0
-            crown_velocity += self.vel_ti[j] / 120.0
+        for j in range(RING_SIZE):
+            crown += self.pos_ti[j] / RING_SIZE
+            crown_velocity += self.vel_ti[j] / RING_SIZE
         pilot_air = self._air_velocity(crown, elapsed, ti.Vector.zero(ti.f32, 3)) - crown_velocity
         pilot_area_cd = 0.65 * self.spec.canopy_scale**2 * (1.0 - 0.80 * self.opening[None])
-        self.pilot_drag[None] = (0.5 * AIR_DENSITY * pilot_area_cd * pilot_air.norm() / 120.0) * pilot_air
+        self.pilot_drag[None] = (0.5 * AIR_DENSITY * pilot_area_cd * pilot_air.norm() / RING_SIZE) * pilot_air
 
     @ti.func
     def _external_load(self, vertex):
         force = ti.Vector.zero(ti.f32, 3)
-        if vertex >= self.body_start:
-            force = self.body_drag[None]
-        elif vertex < 120:
+        if vertex == self.swivel:
+            force = SWIVEL_MASS_FRACTION * self.body_drag[None]
+        elif vertex >= self.body_start:
+            force = BODY_SAMPLE_MASS_FRACTION * self.body_drag[None]
+        elif vertex < RING_SIZE:
             force = self.pilot_drag[None]
         return force
 
@@ -157,9 +170,9 @@ class FallingPayload(XPBDCloth):
 
     @ti.kernel
     def _rigid_projection(self, ground: ti.f32, collide: ti.i32):
-        center = ti.Vector.zero(ti.f32, 3)
+        center = SWIVEL_MASS_FRACTION * self.pos_ti[self.swivel]
         for j in ti.static(range(8)):
-            center += self.pos_ti[self.body_start + j] / 8.0
+            center += BODY_SAMPLE_MASS_FRACTION * self.pos_ti[self.body_start + j]
         covariance = ti.Matrix.zero(ti.f32, 3, 3)
         for j in ti.static(range(8)):
             covariance += (self.pos_ti[self.body_start + j] - center).outer_product(self.body_points[j])
@@ -178,40 +191,45 @@ class FallingPayload(XPBDCloth):
             center.y = ti.max(center.y, ground + support)
         for j in ti.static(range(8)):
             self.pos_ti[self.body_start + j] = center + rotation @ self.body_points[j]
+        self.pos_ti[self.swivel] = center
         self.body_rotation[None] = rotation
         self.body_center[None] = center
 
     def _project_payload(self, solve_ground):
         self._rigid_projection(self.ground_y, int(solve_ground))
         if solve_ground:
-            self._project_inflation(self.ground_y + self.thickness)
+            self._project_skirt_clearance(self.ground_y + self.thickness)
 
     @ti.kernel
-    def _project_inflation(self, floor: ti.f32):
-        # Approximate internal pressure with a one-sided dome-height constraint.
-        # It is active only for a deployed canopy with airflow into the skirt.
-        crown = ti.Vector.zero(ti.f32, 3)
+    def _project_skirt_clearance(self, floor: ti.f32):
+        # A planar, tilting skirt separates the fabric dome from its suspension
+        # cone. The rest of the cloth can deform on the upper side of the skirt.
         rim = ti.Vector.zero(ti.f32, 3)
-        weights = 0.0
-        for j in range(120):
-            crown += self.pos_ti[j] / 120.0
-            rim += self.pos_ti[2400 + j] / 120.0
-            weights += self.inv_ti[j] + self.inv_ti[2400 + j]
-        direction = rim - self.body_center[None]
-        axis = direction / ti.max(direction.norm(), 1e-6)
+        for j in range(SKIRT_START, self.body_start):
+            rim += self.pos_ti[j] / RING_SIZE
+        center = self.body_center[None]
+        offset = rim - center
+        distance = offset.norm()
+        axis = ti.Vector([0., 1., 0.])
+        if distance > 1e-5:
+            axis = offset / distance
+        # A plane beyond the body's support also separates it from the fabric.
+        support = self.half_size[0]
+        if ti.static(not self.is_sphere):
+            local = ti.abs(self.body_rotation[None].transpose() @ axis)
+            support = local.dot(ti.Vector(self.half_size))
+        plane = ti.max(distance, support + 2.0 * self.thickness)
         airflow = self.incoming_air[None].dot(axis)
         inflation = self.opening[None] * ti.min(1.0, ti.max(0.0, (airflow - 0.5) / 2.5))
-        depth = (crown - rim).dot(axis)
-        correction = ti.min(0.013, ti.max(0.0, 0.55 * self.spec.canopy_scale * inflation - depth))
-        if inflation > 0.0 and correction > 0.0:
-            push = 120.0 * correction * axis / weights
-            for j in range(120):
-                top = self.pos_ti[j] + self.inv_ti[j] * push
-                skirt = self.pos_ti[2400 + j] - self.inv_ti[2400 + j] * push
-                top.y = ti.max(top.y, floor)
-                skirt.y = ti.max(skirt.y, floor)
-                self.pos_ti[j] = top
-                self.pos_ti[2400 + j] = skirt
+        for j in range(self.body_start):
+            p = self.pos_ti[j]
+            height = (p - center).dot(axis)
+            correction = plane - height
+            if j < SKIRT_START:
+                correction = ti.max(0., correction + self.thickness + 0.65 * inflation * self.dome_depth[j])
+            p += correction * axis
+            p.y = ti.max(p.y, floor)
+            self.pos_ti[j] = p
 
     @ti.kernel
     def _shift_origin(self, shift: ti.types.vector(3, ti.f32)):
@@ -232,3 +250,14 @@ class FallingPayload(XPBDCloth):
         return (self.pos_ti.to_numpy() + origin,
                 self.body_center[None].to_numpy() + origin,
                 self.body_rotation[None].to_numpy())
+
+    def visible_tethers(self, vertices, center, rotation):
+        segments = vertices[self.tethers].copy()
+        directions = segments[:, 0] - center
+        if self.is_sphere:
+            fraction = self.half_size[0] / np.maximum(np.linalg.norm(directions, axis=1), 1e-8)
+        else:
+            local = np.abs(directions @ rotation)
+            fraction = np.min(np.asarray(self.half_size) / np.maximum(local, 1e-8), axis=1)
+        segments[:, 1] = center + directions * np.minimum(fraction, 1.0)[:, None]
+        return segments

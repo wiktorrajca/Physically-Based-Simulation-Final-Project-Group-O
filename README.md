@@ -62,9 +62,10 @@ payload poses. Use `--wind-strength 0` for still air.
 The payloads spawn 193 m above the ground, moving sideways with the local air
 and starting at zero vertical speed. A pilot-chute drag model pulls on each
 packed canopy. The canopies open at staggered times as the fabric
-constraints transition to the deployed shape. An airflow-dependent dome-height
-constraint approximates internal inflation. The suspension lines transfer
-load to the rotating rigid payloads.
+constraints transition to the deployed shape. A planar skirt can tilt with
+the suspension. It keeps the deformable dome above the lines, with extra
+dome height as the canopy inflates. Each set of lines transfers load through
+a common swivel, so payload rotation does not twist the lines around the body.
 The wind combines height-dependent shear and traveling gusts. Canopy triangles
 and payloads sample it at their own world positions on every substep, then
 use their relative air velocity to compute drag.

@@ -35,7 +35,8 @@ class AssemblyView:
     def render(self, scene, positions, center, rotation, overview):
         spec = self.drop.spec
         self.surface.from_numpy(positions.astype(np.float32))
-        self.lines.from_numpy(positions[self.drop.tethers].reshape(-1, 3).astype(np.float32))
+        lines = self.drop.visible_tethers(positions, center, rotation)
+        self.lines.from_numpy(lines.reshape(-1, 3).astype(np.float32))
         scene.mesh(self.surface, indices=self.indices, color=spec.color, two_sided=True)
         scene.lines(self.lines, width=1.25, color=(0.83, 0.87, 0.92))
         if self.drop.is_sphere or overview:
