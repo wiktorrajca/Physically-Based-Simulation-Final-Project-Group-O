@@ -110,6 +110,18 @@ class TestSolver(unittest.TestCase):
         np.testing.assert_allclose(c.positions[pins], c.scene.pin_positions, atol=0.0)
         np.testing.assert_allclose(c.velocities[pins], 0.0, atol=0.0)
 
+    def test_kinematic_pins_follow_moving_targets_and_velocities(self):
+        c = self._make()
+        pins = c.scene.pinned_indices
+        targets = c.positions[pins] + np.array([0.1, 0.2, -0.05])
+        velocities = np.tile([0.5, 1.0, -0.25], (len(pins), 1))
+
+        c.set_kinematic_pins(pins, targets, velocities)
+        c.step(1 / 240)
+
+        np.testing.assert_allclose(c.positions[pins], targets, atol=0.0)
+        np.testing.assert_allclose(c.velocities[pins], velocities, atol=1e-6)
+
     def test_deterministic(self):
         a, b = self._make(projection="colored"), self._make(projection="colored")
         for _ in range(100):

@@ -275,10 +275,12 @@ class XPBDCanopy(Canopy):
         self.hinge_comp = ti.field(ti.f32, shape=nh)
         self.hinge_lambda = ti.field(ti.f32, shape=nh)
         self.fixed_pos_ti = ti.Vector.field(3, ti.f32, shape=n)
+        self.fixed_vel_ti = ti.Vector.field(3, ti.f32, shape=n)
 
         self.inv_ti.from_numpy(inv.astype(np.float32))
         self.mass_ti.from_numpy(self.masses.astype(np.float32))
         self.fixed_pos_ti.from_numpy(self._fixed_positions.astype(np.float32))
+        self.fixed_vel_ti.from_numpy(self.pin_velocities.astype(np.float32))
         tri_pad = np.zeros((nt, 3), np.int32)
         tri_pad[: self.num_tris] = self.triangles
         self.tri_ti.from_numpy(tri_pad)
@@ -377,6 +379,44 @@ class XPBDCanopy(Canopy):
                     if value is not None:
                         return value
         return None
+
+    def set_kinematic_pins(self, indices, positions, velocities=None):
+        """Set targets and velocities for vertices already marked as pinned."""
+        indices = np.asarray(indices)
+        if indices.ndim != 1 or not np.issubdtype(indices.dtype, np.integer):
+            raise ValueError("indices must be a one-dimensional integer array")
+        indices = indices.astype(np.int64, copy=False)
+        if (indices.size and (indices.min() < 0 or indices.max() >= self.num_verts)):
+            raise ValueError("pin index outside vertex range")
+        if len(np.unique(indices)) != len(indices):
+            raise ValueError("pin indices must be unique")
+        if np.any(self.inverse_masses[indices] != 0.0):
+            raise ValueError("kinematic pins must have zero inverse mass")
+        pin_slots = {int(index): slot for slot, index in
+                     enumerate(self.scene.pinned_indices)}
+        if any(int(index) not in pin_slots for index in indices):
+            raise ValueError("kinematic pins must be listed in scene.pinned_indices")
+
+        positions = np.asarray(positions, dtype=np.float64)
+        if positions.shape != (len(indices), 3) or not np.isfinite(positions).all():
+            raise ValueError("positions must be a finite array with shape (len(indices), 3)")
+        if velocities is None:
+            velocities = np.zeros_like(positions)
+        else:
+            velocities = np.asarray(velocities, dtype=np.float64)
+            if velocities.shape != positions.shape or not np.isfinite(velocities).all():
+                raise ValueError("velocities must be a finite array matching positions")
+
+        self._fixed_positions[indices] = positions
+        self.pin_velocities[indices] = velocities
+        self.positions[indices] = positions
+        self.velocities[indices] = velocities
+        for index, position, velocity in zip(indices, positions, velocities):
+            self.scene.pin_positions[pin_slots[int(index)]] = position
+            self.fixed_pos_ti[int(index)] = position
+            self.fixed_vel_ti[int(index)] = velocity
+            self.pos_ti[int(index)] = position
+            self.vel_ti[int(index)] = velocity
 
     @staticmethod
     def _validate_mesh(rest, triangles):
@@ -563,7 +603,7 @@ class XPBDCanopy(Canopy):
                 self.vel_ti[i] = v
             else:
                 self.pos_ti[i] = self.fixed_pos_ti[i]
-                self.vel_ti[i] = ti.Vector([0.0, 0.0, 0.0])
+                self.vel_ti[i] = self.fixed_vel_ti[i]
 
     @ti.kernel
     def _k_substep_fused(
@@ -601,7 +641,7 @@ class XPBDCanopy(Canopy):
                 self.vel_ti[i] = v
                 self.pos_ti[i] += h * v
             else:
-                self.vel_ti[i] = ti.Vector([0.0, 0.0, 0.0])
+                self.vel_ti[i] = self.fixed_vel_ti[i]
 
         for idx in range(ti.max(self.num_edges, self.num_hinges)):
             if idx < self.num_edges:

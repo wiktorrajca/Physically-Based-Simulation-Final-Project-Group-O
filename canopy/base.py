@@ -17,6 +17,7 @@ class Canopy(ABC):
         self.scene = scene
         self.positions = scene.initial_positions.copy()
         self.velocities = np.zeros_like(self.positions)
+        self.pin_velocities = np.zeros_like(self.positions)
         self.masses = scene.masses
         self.inverse_masses = 1 / self.masses
         self.inverse_masses[scene.pinned_indices] = 0
@@ -25,7 +26,7 @@ class Canopy(ABC):
 
     def enforce_pins(self):
         self.positions[self.scene.pinned_indices] = self.scene.pin_positions
-        self.velocities[self.scene.pinned_indices] = 0
+        self.velocities[self.scene.pinned_indices] = self.pin_velocities[self.scene.pinned_indices]
 
     def external_forces(self, positions=None, velocities=None, time=None):
         """Shared load model, callable at intermediate solver states too."""
