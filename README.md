@@ -77,6 +77,39 @@ The scene bounds serve as a visual reference and allow free drift. Each
 canopy handles its own self-contact, and each assembly collides with the
 ground. Separate assemblies can pass through each other.
 
+## Interactive present drops
+
+```sh
+python run_present_scene.py
+python run_present_scene.py --headless --presents 4 --seconds 2
+```
+
+Press **N** to spawn another parachute and present. The **Wind X/Y/Z** and
+**Gust** sliders affect every active canopy immediately. Toggle **Inflation
+pressure** during flight to compare its effect. Crown reinforcement applies
+automatically as the canopy opens.
+**Space** pauses or resumes. **Step once** or **Right Arrow** pauses the
+scene and calculates exactly one physics step. **R** clears the scene,
+and **Esc** closes the window. Use **Remove oldest**
+to free a slot, or set a different limit with `--capacity` (default 4).
+The camera follows the newest active present and keeps the canopy and box in
+frame. Stationary white dots show movement through the air. The default release
+height is 133 m, about 20 seconds of simulated fall time in still air. Use
+`--height` to change it. The viewer displays signed vertical payload speed.
+
+Each present is a rigid-body box on a Geoid canopy with kinematic attachment
+points. Each canopy starts with accordion pleats on top of the box. Pilot-chute
+drag pulls the bundle away while the solver blends its folded edge lengths and
+bend angles toward the open canopy. Incoming air through the rim produces
+outward pressure, and a tapered crown panel helps the dome
+hold its shape as the cloth moves. These effects adapt the original wind
+scene's model to the Geoid. The boxes and fabric collide with the ground,
+and each assembly simulates independently. **Simulation rate (%)** sets a
+target from 10% to 100%. At 50%, the viewer targets 30 physics steps per
+real second instead of 60. Each step still advances 1/60 of a simulated
+second. The viewer reports the measured physics step rate.
+The headless benchmark reports physics throughput after kernel warm-up.
+
 ## Shared canopy experiments
 
 Start the interactive 3D viewer from this directory:

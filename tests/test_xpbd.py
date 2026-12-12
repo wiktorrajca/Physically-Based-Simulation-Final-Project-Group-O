@@ -122,6 +122,28 @@ class TestSolver(unittest.TestCase):
         np.testing.assert_allclose(c.positions[pins], targets, atol=0.0)
         np.testing.assert_allclose(c.velocities[pins], velocities, atol=1e-6)
 
+    def test_kinematic_pins_interpolate_through_substeps(self):
+        c = self._make(substeps=4)
+        c.step(1 / 240)
+        pins = c.scene.pinned_indices
+        start = c.positions[pins].copy()
+        delta = np.array([0.04, 0.08, -0.02])
+        target = start + delta
+        samples = []
+        substep = c._k_substep_fused
+
+        def record_pin_positions(*args):
+            substep(*args)
+            samples.append(c.pos_ti.to_numpy()[pins])
+
+        c._k_substep_fused = record_pin_positions
+        c.set_kinematic_pins(pins, target, interpolate=True)
+        c.step(1 / 240)
+
+        expected = start[None, :, :] + np.arange(1, 5)[:, None, None] * delta / 4
+        np.testing.assert_allclose(samples, expected, atol=1e-6)
+        np.testing.assert_allclose(c.positions[pins], target, atol=0.0)
+
     def test_deterministic(self):
         a, b = self._make(projection="colored"), self._make(projection="colored")
         for _ in range(100):

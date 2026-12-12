@@ -1,6 +1,7 @@
 """Run all parachute meshes coupled to a falling rigid-body box."""
 
 import argparse
+import math
 import time
 
 import numpy as np
@@ -34,7 +35,7 @@ def _box_mesh(half_extents):
 class ParachuteBoxSim:
     """One canopy mesh, its suspension lines, and the attached falling box."""
 
-    def __init__(self, config, ti, dt):
+    def __init__(self, config, ti, dt, *, wind=None, canopy_class=XPBDCanopy):
         self.name = config["name"]
         self.path = config["file"]
         self.ti = ti
@@ -43,7 +44,7 @@ class ParachuteBoxSim:
                       (0.85, 0.18, 0.18) if "Spheroid" in self.name else
                       (0.45, 0.85, 0.45))
         self.scene, self.lines_np = build_scene_with_optional_strings(
-            self.path, self._default_wind())
+            self.path, wind if wind is not None else self._default_wind())
         self.attachment_ids = np.asarray(self.scene.pinned_indices, dtype=np.int64)
         if len(self.attachment_ids) != 4:
             raise ValueError(f"{self.name} needs exactly four box attachment points")
@@ -55,7 +56,7 @@ class ParachuteBoxSim:
         self.scene.pin_positions[:, 1] += lift
 
         is_fine = "Spheroid" in self.name
-        self.canopy = XPBDCanopy(
+        self.canopy = canopy_class(
             self.scene,
             substeps=16 if is_fine else 6,
             iterations=4,
@@ -124,21 +125,11 @@ class ParachuteBoxSim:
             position=self.initial_box_position.copy(),
             mass=11.0, restitution=0.15,
         )
-        self._edge_ids = self._attachment_edge_ids()
-
-    def _attachment_edge_ids(self):
+        self._attachment_edges = []
         edges = self.canopy.edges.to_numpy()
-        edge_lookup = {tuple(sorted(map(int, edge))): i for i, edge in enumerate(edges)}
-        attached = []
         for pin in self.attachment_ids:
-            attached.append([
-                edge_lookup[tuple(sorted((int(pin), int(other))))]
-                for edge in edges
-                if pin in edge
-                for other in edge
-                if other != pin
-            ])
-        return attached
+            edge_ids, endpoints = np.nonzero(edges == pin)
+            self._attachment_edges.append((edge_ids, edges[edge_ids, 1 - endpoints]))
 
     def _anchors(self):
         offsets = self.anchor_local @ rotation_matrix(self.box.orientation).T
@@ -149,51 +140,57 @@ class ParachuteBoxSim:
     def _update_box_field(self):
         self.box_vertices_ti.from_numpy(self.box.world_vertices().astype(np.float32))
 
-    def _update_attachments(self):
+    def _update_attachments(self, *, interpolate=False):
         positions, velocities = self._anchors()
-        self.canopy.set_kinematic_pins(self.attachment_ids, positions, velocities)
+        self.canopy.set_kinematic_pins(
+            self.attachment_ids, positions, velocities, interpolate=interpolate,
+        )
 
     def _apply_canopy_reactions(self):
-        edges = self.canopy.edges.to_numpy()
         lambdas = self.canopy.edge_lambda.to_numpy()
         h = self.dt / self.canopy.substeps
-        for pin, edge_ids in zip(self.attachment_ids, self._edge_ids):
-            anchor = self.canopy.positions[pin]
-            for edge_id in edge_ids:
-                i, j = map(int, edges[edge_id])
-                other = j if i == pin else i
-                direction = self.canopy.positions[pin] - self.canopy.positions[other]
-                length = np.linalg.norm(direction)
-                if length > 1e-10:
-                    force = (lambdas[edge_id] / (h * h)) * direction / length
-                    self.box.apply_force(force, point=anchor)
+        positions = self.canopy.positions
+        for pin, (edge_ids, neighbors) in zip(self.attachment_ids, self._attachment_edges):
+            anchor = positions[pin]
+            directions = anchor - positions[neighbors]
+            lengths = np.linalg.norm(directions, axis=1)
+            valid = lengths > 1e-10
+            force_scales = lambdas[edge_ids[valid]] / (h * h * lengths[valid])
+            force = (force_scales[:, None] * directions[valid]).sum(axis=0)
+            self.box.apply_force(force, point=anchor)
 
     def step(self):
         self.box.step(self.dt)
         ground_penetration = self.box.minimum_height()
         if ground_penetration < 0:
             self.box.position[1] -= ground_penetration
-            if self.box.velocity[1] < 0:
-                self.box.velocity[1] *= -self.box.restitution
+            if self.box.velocity[1] < 0.:
+                impact_speed = -self.box.velocity[1]
+                self.box.velocity[1] = self.box.restitution * impact_speed if impact_speed > 1. else 0.
+            self.box.velocity[::2] *= math.exp(-8. * self.dt)
+            self.box.angular_velocity *= math.exp(-12. * self.dt)
 
-        self._update_attachments()
+        self._update_attachments(interpolate=True)
         self.canopy.step(self.dt)
         self._apply_canopy_reactions()
 
-    def reset(self):
-        self.box.position[:] = self.initial_box_position
+    def reset(self, offset=(0., 0., 0.), *, scene_time=0., initial_positions=None):
+        if initial_positions is None:
+            initial_positions = self.scene.initial_positions
+        initial = initial_positions + offset
+        self.box.position[:] = self.initial_box_position + offset
         self.box.velocity[:] = 0
         self.box.orientation[:] = [1., 0., 0., 0.]
         self.box.angular_velocity[:] = 0
         self.box.clear_forces()
         self.box.gravity = np.asarray(self.scene.gravity, dtype=np.float64).copy()
 
-        self.scene.pin_positions[:] = self.initial_attachment_positions
-        self.canopy.positions[:] = self.scene.initial_positions
+        self.scene.pin_positions[:] = self.initial_attachment_positions + offset
+        self.canopy.positions[:] = initial
         self.canopy.velocities[:] = 0
-        self.canopy.time = 0
-        self.canopy._fixed_positions[:] = self.scene.initial_positions
-        initial = self.scene.initial_positions.astype(np.float32)
+        self.canopy.time = scene_time
+        self.canopy._fixed_positions[:] = initial
+        initial = initial.astype(np.float32)
         self.canopy.pos_ti.from_numpy(initial)
         self.canopy.prev_ti.from_numpy(initial)
         self.canopy.vel_ti.from_numpy(np.zeros_like(initial))

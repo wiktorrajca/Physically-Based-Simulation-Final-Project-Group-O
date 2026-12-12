@@ -97,6 +97,7 @@ class XPBDCanopy(Canopy):
         extra_edges: Optional[np.ndarray] = None,
         extra_edge_compliance: float = 1.0e-5,
         extra_edges_tension_only: bool = True,
+        ground_height: Optional[float] = None,
     ) -> None:
         super().__init__(scene)
 
@@ -107,6 +108,8 @@ class XPBDCanopy(Canopy):
         self.max_velocity = float(max_velocity)
         self.jacobi_omega = float(jacobi_omega)
         self.verbose = bool(verbose)
+        self.has_ground = ground_height is not None
+        self.ground_height = float(ground_height) if self.has_ground else 0.
 
         if self.substeps < 1 or self.iterations < 1:
             raise ValueError("substeps and iterations must both be >= 1")
@@ -183,6 +186,7 @@ class XPBDCanopy(Canopy):
         # GPU-resident state flags (sync_cpu=True by default for unit tests / harness)
         self.sync_cpu = True
         self._gpu_dirty = True
+        self._interpolate_pins = False
 
         # ---- topology and colouring ----
         edges, rest_len, hinges, phi0 = self._build_topology(self.rest_positions, self.triangles)
@@ -380,8 +384,8 @@ class XPBDCanopy(Canopy):
                         return value
         return None
 
-    def set_kinematic_pins(self, indices, positions, velocities=None):
-        """Set targets and velocities for vertices already marked as pinned."""
+    def set_kinematic_pins(self, indices, positions, velocities=None, *, interpolate=False):
+        """Set pinned targets, optionally reaching them over the next cloth step."""
         indices = np.asarray(indices)
         if indices.ndim != 1 or not np.issubdtype(indices.dtype, np.integer):
             raise ValueError("indices must be a one-dimensional integer array")
@@ -411,12 +415,29 @@ class XPBDCanopy(Canopy):
         self.pin_velocities[indices] = velocities
         self.positions[indices] = positions
         self.velocities[indices] = velocities
-        for index, position, velocity in zip(indices, positions, velocities):
+        for index, position in zip(indices, positions):
             self.scene.pin_positions[pin_slots[int(index)]] = position
-            self.fixed_pos_ti[int(index)] = position
-            self.fixed_vel_ti[int(index)] = velocity
-            self.pos_ti[int(index)] = position
-            self.vel_ti[int(index)] = velocity
+        self._set_pin_fields(indices.astype(np.int32), positions.astype(np.float32),
+                             velocities.astype(np.float32), int(interpolate))
+        self._interpolate_pins |= interpolate
+
+    @ti.kernel
+    def _set_pin_fields(
+        self,
+        indices: ti.types.ndarray(dtype=ti.i32, ndim=1),
+        positions: ti.types.ndarray(dtype=ti.f32, ndim=2),
+        velocities: ti.types.ndarray(dtype=ti.f32, ndim=2),
+        interpolate: ti.i32,
+    ):
+        for row in range(indices.shape[0]):
+            index = indices[row]
+            position = ti.Vector([positions[row, 0], positions[row, 1], positions[row, 2]])
+            velocity = ti.Vector([velocities[row, 0], velocities[row, 1], velocities[row, 2]])
+            self.fixed_pos_ti[index] = position
+            self.fixed_vel_ti[index] = velocity
+            self.vel_ti[index] = velocity
+            if interpolate == 0:
+                self.pos_ti[index] = position
 
     @staticmethod
     def _validate_mesh(rest, triangles):
@@ -564,7 +585,9 @@ class XPBDCanopy(Canopy):
     # Taichi kernels
     # ------------------------------------------------------------------
     @ti.func
-    def _tri_load(self, t: ti.i32, wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32):
+    def _tri_load(
+        self, t: ti.i32, wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32, pressure: ti.f32,
+    ):
         a = self.tri_ti[t][0]
         b = self.tri_ti[t][1]
         c = self.tri_ti[t][2]
@@ -577,13 +600,13 @@ class XPBDCanopy(Canopy):
             A = 0.5 * A2
             vc = (self.vel_ti[a] + self.vel_ti[b] + self.vel_ti[c]) / 3.0
             un = (ti.Vector([wx, wy, wz]) - vc).dot(n)
-            out = (k * A * ti.abs(un) * un) * n
+            out = (A * (k * ti.abs(un) * un + pressure)) * n
         return out
 
     @ti.kernel
     def _k_loads_only(self, wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32, gx: ti.f32, gy: ti.f32, gz: ti.f32):
         for t in range(self.num_tris):
-            self.tri_force[t] = self._tri_load(t, wx, wy, wz, k) / 3.0
+            self.tri_force[t] = self._tri_load(t, wx, wy, wz, k, 0.0) / 3.0
         for i in range(self.num_verts):
             f = ti.Vector([gx, gy, gz]) * self.mass_ti[i]
             for kk in range(self.vt_ptr[i], self.vt_ptr[i + 1]):
@@ -592,38 +615,48 @@ class XPBDCanopy(Canopy):
             self.fy[i] = f[1]
             self.fz[i] = f[2]
 
+    @ti.func
+    def _recover_free_vertex(self, i: ti.i32, inv_h: ti.f32, vmax: ti.f32):
+        position = self.pos_ti[i]
+        previous = self.prev_ti[i]
+        if ti.static(self.has_ground):
+            if position.y < self.ground_height:
+                # Inelastic contact with some tangential friction. Position and
+                # recovered velocity must agree before the next XPBD substep.
+                position = previous + 0.8 * (position - previous)
+                position.y = self.ground_height
+                previous.y = self.ground_height
+                self.pos_ti[i] = position
+        velocity = (position - previous) * inv_h
+        speed = velocity.norm()
+        if speed > vmax:
+            velocity *= vmax / speed
+        self.vel_ti[i] = velocity
+
     @ti.kernel
-    def _k_recover_and_pins(self, inv_h: ti.f32, vmax: ti.f32):
+    def _k_recover_and_pins(self, inv_h: ti.f32, vmax: ti.f32, finish_pins: ti.i32):
         for i in range(self.num_verts):
             if self.inv_ti[i] > 0.0:
-                v = (self.pos_ti[i] - self.prev_ti[i]) * inv_h
-                s = v.norm()
-                if s > vmax:
-                    v *= vmax / s
-                self.vel_ti[i] = v
-            else:
+                self._recover_free_vertex(i, inv_h, vmax)
+            elif finish_pins:
                 self.pos_ti[i] = self.fixed_pos_ti[i]
                 self.vel_ti[i] = self.fixed_vel_ti[i]
 
     @ti.kernel
     def _k_substep_fused(
         self, h: ti.f32, damp: ti.f32, vmax: ti.f32, inv_hprev: ti.f32,
-        do_recover: ti.i32, do_taichi_loads: ti.i32,
+        do_recover: ti.i32, do_taichi_loads: ti.i32, pin_fraction: ti.f32,
         wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32,
-        gx: ti.f32, gy: ti.f32, gz: ti.f32,
+        gx: ti.f32, gy: ti.f32, gz: ti.f32, pressure: ti.f32,
     ):
         if do_recover == 1:
             for i in range(self.num_verts):
                 if self.inv_ti[i] > 0.0:
-                    vr = (self.pos_ti[i] - self.prev_ti[i]) * inv_hprev
-                    sr = vr.norm()
-                    if sr > vmax:
-                        vr *= vmax / sr
-                    self.vel_ti[i] = vr
+                    self._recover_free_vertex(i, inv_hprev, vmax)
 
         if do_taichi_loads == 1:
             for t in range(self.num_tris):
-                self.tri_force[t] = self._tri_load(t, wx, wy, wz, k) / 3.0
+                self.tri_force[t] = self._tri_load(t, wx, wy, wz, k, pressure) / 3.0
 
         for i in range(self.num_verts):
             w = self.inv_ti[i]
@@ -641,6 +674,7 @@ class XPBDCanopy(Canopy):
                 self.vel_ti[i] = v
                 self.pos_ti[i] += h * v
             else:
+                self.pos_ti[i] += pin_fraction * (self.fixed_pos_ti[i] - self.pos_ti[i])
                 self.vel_ti[i] = self.fixed_vel_ti[i]
 
         for idx in range(ti.max(self.num_edges, self.num_hinges)):
@@ -793,6 +827,15 @@ class XPBDCanopy(Canopy):
         self.fy.from_numpy(f[:, 1].astype(np.float32))
         self.fz.from_numpy(f[:, 2].astype(np.float32))
 
+    def _before_substeps(self, dt, wind):
+        pass
+
+    def _surface_pressure(self, wind):
+        return 0.0
+
+    def _project_shape(self):
+        pass
+
     def _step(self, dt: float):
         dt = float(dt)
         if not math.isfinite(dt) or dt <= 0.0:
@@ -822,23 +865,26 @@ class XPBDCanopy(Canopy):
             w = np.asarray(self.scene.wind.velocity(np.zeros((1, 3)), t0)[0], dtype=np.float64)
             wx, wy, wz = float(w[0]), float(w[1]), float(w[2])
             gx, gy, gz = float(g[0]), float(g[1]), float(g[2])
+            self._before_substeps(dt, w)
+            pressure = self._surface_pressure(w)
 
         for s in range(self.substeps):
+            pin_fraction = 1. / (self.substeps - s) if self._interpolate_pins else 0.
             if taichi_loads:
                 self._k_substep_fused(
                     h, damp, self.max_velocity, inv_h,
-                    1 if s > 0 else 0, 1,
-                    wx, wy, wz, k, gx, gy, gz,
+                    1 if s > 0 else 0, 1, pin_fraction,
+                    wx, wy, wz, k, gx, gy, gz, pressure,
                 )
             else:
                 t = t0 + s * h
                 if s > 0:
-                    self._k_recover_and_pins(inv_h, self.max_velocity)
+                    self._k_recover_and_pins(inv_h, self.max_velocity, 0)
                 self._numpy_loads_into_fields(t)
                 self._k_substep_fused(
                     h, damp, self.max_velocity, inv_h,
-                    0, 0,
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0, 0, pin_fraction,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                 )
 
             if self.projection == "hybrid":
@@ -848,7 +894,9 @@ class XPBDCanopy(Canopy):
             else:
                 self._k_constraints_colored(inv_h2, self.iterations)
 
-        self._k_recover_and_pins(inv_h, self.max_velocity)
+        self._project_shape()
+        self._k_recover_and_pins(inv_h, self.max_velocity, 1)
+        self._interpolate_pins = False
 
         if self.sync_cpu:
             new_p = self.pos_ti.to_numpy()
