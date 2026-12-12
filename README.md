@@ -97,8 +97,9 @@ frame. Stationary white dots show movement through the air. The default release
 height is 133 m, about 20 seconds of simulated fall time in still air. Use
 `--height` to change it. The viewer displays signed vertical payload speed.
 
-Each present is a rigid-body box on a Geoid canopy with kinematic attachment
-points. Each canopy starts with accordion pleats on top of the box. Pilot-chute
+Each present couples Khadzhimurad's rigid-body box to the Geoid canopy using
+moving suspension anchors. The canopy runs the original `XPBD R/xpbd.py`
+solver with swept vertex–triangle contact, edge–edge contact, and untangling. Each canopy starts with accordion pleats on top of the box. Pilot-chute
 drag pulls the bundle away while the solver blends its folded edge lengths and
 bend angles toward the open canopy. Incoming air through the rim produces
 outward pressure, and a tapered crown panel helps the dome

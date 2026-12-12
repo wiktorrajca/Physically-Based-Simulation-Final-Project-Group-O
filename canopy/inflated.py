@@ -1,11 +1,15 @@
 """Canopy deployment, pressure, and crown projection from the wind scene."""
 
 from dataclasses import dataclass
+from importlib import import_module
 
 import numpy as np
 import taichi as ti
 
-from canopy.xpbd import EPS_D, XPBDCanopy
+# Import the existing descent solver from its original directory.
+descent_xpbd = import_module("XPBD R.xpbd")
+XPBDCloth = descent_xpbd.XPBDCloth
+signed_dihedral_numpy = descent_xpbd.signed_dihedral_numpy
 
 RELEASE_DELAY = 0.75
 OPENING_DURATION = 0.65
@@ -29,11 +33,22 @@ def _rim_area_vector(rim):
 
 
 @ti.data_oriented
-class InflatedCanopy(XPBDCanopy):
+class InflatedCanopy(XPBDCloth):
     """Release a bundled canopy and blend its constraints to the open shape."""
 
     def __init__(self, scene, *, extra_edges, effects=None, **kwargs):
-        super().__init__(scene, extra_edges=extra_edges, ground_height=0.008, **kwargs)
+        self.scene = scene
+        super().__init__(
+            scene.rest_positions, scene.initial_positions, scene.triangles, scene.masses,
+            scene.pinned_indices, extra_edges=extra_edges,
+            gravity=scene.gravity, damping=scene.material.damping,
+            drag_k=0.5 * scene.material.air_density * scene.material.drag_coefficient,
+            kinematic_pins=True, max_velocity=60., **kwargs,
+        )
+        self.positions = scene.initial_positions.copy()
+        self.velocities = np.zeros_like(self.positions)
+        self.pin_velocities = np.zeros_like(scene.pin_positions)
+        self.pressure_ti = ti.field(ti.f32, shape=())
         self.effects = effects if effects is not None else InflationEffects()
         fabric = np.unique(self.triangles)
         rim = np.intersect1d(fabric, extra_edges)
@@ -80,14 +95,12 @@ class InflatedCanopy(XPBDCanopy):
         self.packed_lengths[fabric_edges] = np.linalg.norm(a - b, axis=1)
 
         self.open_angles = self.hinge_phi.to_numpy()
-        self.packed_angles = self.open_angles.copy()
+        self.packed_angle_offsets = np.zeros_like(self.open_angles)
         if self.num_hinges:
             hinges = self.hinges.to_numpy()[:self.num_hinges]
-            a, b, c, d = self.packed_positions[hinges].transpose(1, 0, 2)
-            n1, n2 = np.cross(b - a, c - a), np.cross(b - a, d - a)
-            cosine = np.einsum("ij,ij->i", n1, n2)
-            cosine /= np.linalg.norm(n1, axis=1) * np.linalg.norm(n2, axis=1)
-            self.packed_angles[:self.num_hinges] = np.arccos(np.clip(cosine, -1 + EPS_D, 1 - EPS_D))
+            angles = np.array([signed_dihedral_numpy(*pose) for pose in self.packed_positions[hinges]])
+            offsets = angles - self.open_angles[:self.num_hinges]
+            self.packed_angle_offsets[:self.num_hinges] = (offsets + np.pi) % (2. * np.pi) - np.pi
         self.release_time = 0.
         self.opening = 1.
 
@@ -121,18 +134,63 @@ class InflatedCanopy(XPBDCanopy):
         if opening != self.opening:
             self.opening = opening
             self.edge_rest.from_numpy((1. - opening) * self.packed_lengths + opening * self.open_lengths)
-            self.hinge_phi.from_numpy((1. - opening) * self.packed_angles + opening * self.open_angles)
+            angles = self.open_angles + (1. - opening) * self.packed_angle_offsets
+            self.hinge_phi.from_numpy((angles + np.pi) % (2. * np.pi) - np.pi)
 
-    def _step(self, dt):
+    def reset_coupled_state(self, positions, scene_time):
+        self.reset(positions)
+        self.positions[:] = positions
+        self.velocities.fill(0.)
+        self.pin_velocities.fill(0.)
+        self.pressure_ti[None] = 0.
+        self.time = scene_time
+
+    def set_kinematic_pins(self, indices, positions, velocities, *, interpolate=False):
+        # The rigid-body runner always supplies all pins, in scene order.
+        self.scene.pin_positions[:] = positions
+        self.pin_velocities[:] = velocities
+        self._set_pin_targets(
+            indices.astype(np.int32), positions.astype(np.float32),
+            velocities.astype(np.float32), int(interpolate),
+        )
+
+    @ti.kernel
+    def _set_pin_targets(
+        self,
+        indices: ti.types.ndarray(dtype=ti.i32, ndim=1),
+        positions: ti.types.ndarray(dtype=ti.f32, ndim=2),
+        velocities: ti.types.ndarray(dtype=ti.f32, ndim=2),
+        interpolate: ti.i32,
+    ):
+        for row in range(indices.shape[0]):
+            index = indices[row]
+            position = ti.Vector([positions[row, 0], positions[row, 1], positions[row, 2]])
+            velocity = ti.Vector([velocities[row, 0], velocities[row, 1], velocities[row, 2]])
+            self.fixed_pos_ti[index] = position
+            self.fixed_vel_ti[index] = velocity
+            self.vel_ti[index] = velocity
+            if interpolate == 0:
+                self.pos_ti[index] = position
+
+    def step(self, dt):
         elapsed = self.time - self.release_time
         progress = float(np.clip((elapsed - RELEASE_DELAY) / OPENING_DURATION, 0., 1.))
         self._set_opening(progress**2 * (3. - 2. * progress))
-        super()._step(dt)
-
-    def _before_substeps(self, dt, wind):
+        wind = self.scene.wind.velocity(np.zeros((1, 3)), self.time)[0]
         if self.opening < 1.:
-            drag_area = PILOT_DRAG_AREA * (1. - self.opening)
-            self._pull_pack(dt, float(wind[0]), float(wind[1]), float(wind[2]), drag_area)
+            self._pull_pack(dt, *wind, PILOT_DRAG_AREA * (1. - self.opening))
+        self.pressure_ti[None] = self._pressure_from_air(wind)
+        super().step(dt, wind)
+        np.copyto(self.positions, self.pos_ti.to_numpy())
+        np.copyto(self.velocities, self.vel_ti.to_numpy())
+        self.positions[self.pinned_indices] = self.scene.pin_positions
+        self.velocities[self.pinned_indices] = self.pin_velocities
+        if not (np.isfinite(self.positions).all() and np.isfinite(self.velocities).all()):
+            raise FloatingPointError(f"Non-finite cloth state at t={self.time:g}")
+
+    @ti.func
+    def _surface_pressure(self):
+        return self.pressure_ti[None]
 
     @ti.kernel
     def _pull_pack(self, dt: ti.f32, wx: ti.f32, wy: ti.f32, wz: ti.f32, drag_area: ti.f32):
@@ -147,7 +205,7 @@ class InflatedCanopy(XPBDCanopy):
                 index = self.crown[j]
                 self.vel_ti[index] += self.crown_mass[j] * self.inv_ti[index] * impulse
 
-    def _surface_pressure(self, wind):
+    def _pressure_from_air(self, wind):
         if not self.effects.pressure:
             return 0.
         area_vector = _rim_area_vector(self.positions[self.rim])
@@ -155,12 +213,12 @@ class InflatedCanopy(XPBDCanopy):
         if area <= 1e-10:
             return 0.
         # Kinematic terminals carry the velocity of the attached payload.
-        relative_air = wind - self.pin_velocities[self.scene.pinned_indices].mean(axis=0)
+        relative_air = wind - self.pin_velocities.mean(axis=0)
         intake = max(0., float(relative_air @ area_vector / area))
         opening = self.opening * min(1., area / self.rest_area)
         return self.outward_sign * 0.5 * self.scene.material.air_density * intake**2 * opening
 
-    def _project_shape(self):
+    def _finish_step(self):
         rim = self.positions[self.rim]
         rim_center = rim.mean(axis=0)
         spread = np.linalg.norm(rim - rim_center) / self.rest_spread

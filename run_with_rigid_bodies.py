@@ -35,11 +35,12 @@ def _box_mesh(half_extents):
 class ParachuteBoxSim:
     """One canopy mesh, its suspension lines, and the attached falling box."""
 
-    def __init__(self, config, ti, dt, *, wind=None, canopy_class=XPBDCanopy):
+    def __init__(self, config, ti, dt, *, wind=None, canopy_class=XPBDCanopy, track_metrics=True):
         self.name = config["name"]
         self.path = config["file"]
         self.ti = ti
         self.dt = dt
+        self.track_metrics = track_metrics
         self.color = ((0.25, 0.65, 0.95) if "Flat" in self.name else
                       (0.85, 0.18, 0.18) if "Spheroid" in self.name else
                       (0.45, 0.85, 0.45))
@@ -58,16 +59,12 @@ class ParachuteBoxSim:
         is_fine = "Spheroid" in self.name
         self.canopy = canopy_class(
             self.scene,
-            substeps=16 if is_fine else 6,
+            substeps=config.get("substeps", 16 if is_fine else 6),
             iterations=4,
-            bending_mode="dihedral",
             bending_compliance=5.0e-3 if is_fine else 1.0e-2,
-            projection="hybrid",
             extra_edges=self.lines_np,
             extra_edge_compliance=1.0e-5,
-            extra_edges_tension_only=True,
         )
-        self.canopy.sync_cpu = True
         self.initial_attachment_positions = self.scene.pin_positions.copy()
         self._create_box()
 
@@ -186,20 +183,11 @@ class ParachuteBoxSim:
         self.box.gravity = np.asarray(self.scene.gravity, dtype=np.float64).copy()
 
         self.scene.pin_positions[:] = self.initial_attachment_positions + offset
-        self.canopy.positions[:] = initial
-        self.canopy.velocities[:] = 0
-        self.canopy.time = scene_time
-        self.canopy._fixed_positions[:] = initial
-        initial = initial.astype(np.float32)
-        self.canopy.pos_ti.from_numpy(initial)
-        self.canopy.prev_ti.from_numpy(initial)
-        self.canopy.vel_ti.from_numpy(np.zeros_like(initial))
-        self.canopy.edge_lambda.fill(0)
-        self.canopy.hinge_lambda.fill(0)
-        self.canopy._gpu_dirty = False
+        self.canopy.reset_coupled_state(initial, scene_time)
         self._update_attachments()
         self._update_box_field()
-        self.cached_metrics = compute_detailed_errors(self.canopy, self.lines_np)
+        if self.track_metrics:
+            self.cached_metrics = compute_detailed_errors(self.canopy, self.lines_np)
 
 
 def run_headless_tests(backend, duration=2.0, dt=1 / 240):

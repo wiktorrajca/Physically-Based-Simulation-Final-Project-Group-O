@@ -37,7 +37,7 @@ class PresentScene:
         self.ti = ti
         self.wind = SceneWind(up=0., gust=0.)
         self.effects = InflationEffects()
-        self.config = {"name": "Geoid", "file": str(CANOPY_MESH)}
+        self.config = {"name": "Geoid", "file": str(CANOPY_MESH), "substeps": 4}
         self.height = height
         self.pool = [None] * capacity
         self.active = {}
@@ -51,6 +51,7 @@ class PresentScene:
             self.pool[slot] = ParachuteBoxSim(
                 self.config, self.ti, DT, wind=self.wind,
                 canopy_class=partial(InflatedCanopy, effects=self.effects),
+                track_metrics=False,
             )
         sim = self.pool[slot]
         lane = ((slot + 1) // 2) * (1 if slot % 2 else -1)

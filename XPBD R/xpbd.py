@@ -243,6 +243,7 @@ class XPBDCloth:
         cube_center: tuple = (0.0, 0.85, 0.0),
         cube_half_extent: float = 0.32,
         self_collision_interval: int = 1,
+        kinematic_pins: bool = False,
     ) -> None:
         self.rest_positions = np.asarray(rest_positions, dtype=np.float64)
         self.initial_positions = np.asarray(initial_positions, dtype=np.float64)
@@ -273,6 +274,7 @@ class XPBDCloth:
         self.enable_ee_collision = True
         self.enable_untangling = True
         self.enable_obstacle = False
+        self.kinematic_pins = kinematic_pins
         self.time = 0.0
 
         inv = np.where(self.masses > 0.0, 1.0 / np.maximum(self.masses, 1e-30), 0.0)
@@ -337,6 +339,8 @@ class XPBDCloth:
         self.inv_ti = ti.field(ti.f32, shape=n)
         self.mass_ti = ti.field(ti.f32, shape=n)
         self.fixed_pos_ti = ti.Vector.field(3, ti.f32, shape=n)
+        if self.kinematic_pins:
+            self.fixed_vel_ti = ti.Vector.field(3, ti.f32, shape=n)
 
         self.tri_ti = ti.Vector.field(3, ti.i32, shape=nt)
         self.tri_force = ti.Vector.field(3, ti.f32, shape=nt)
@@ -448,6 +452,8 @@ class XPBDCloth:
         self.pos_ti.from_numpy(init_f32)
         self.prev_ti.from_numpy(init_f32)
         self.fixed_pos_ti.from_numpy(init_f32)
+        if self.kinematic_pins:
+            self.fixed_vel_ti.fill(0.0)
         self.vel_ti.fill(0.0)
         self.edge_lambda.fill(0.0)
         self.hinge_lambda.fill(0.0)
@@ -492,6 +498,9 @@ class XPBDCloth:
     def _project_payload(self, solve_ground):
         pass
 
+    def _finish_step(self):
+        pass
+
     @ti.func
     def _tri_load(
         self, t: ti.i32, wx: ti.f32, wy: ti.f32, wz: ti.f32, k: ti.f32, back_ratio: ti.f32, elapsed: ti.f32
@@ -523,6 +532,7 @@ class XPBDCloth:
         vmax: ti.f32,
         inv_hprev: ti.f32,
         do_recover: ti.i32,
+        pin_fraction: ti.f32,
         wx: ti.f32,
         wy: ti.f32,
         wz: ti.f32,
@@ -560,7 +570,11 @@ class XPBDCloth:
                 self.vel_ti[i] = v
                 self.pos_ti[i] += h * v
             else:
-                self.vel_ti[i] = ti.Vector([0.0, 0.0, 0.0])
+                if ti.static(self.kinematic_pins):
+                    self.pos_ti[i] += pin_fraction * (self.fixed_pos_ti[i] - self.pos_ti[i])
+                    self.vel_ti[i] = self.fixed_vel_ti[i]
+                else:
+                    self.vel_ti[i] = ti.Vector([0.0, 0.0, 0.0])
 
         for idx in range(ti.max(self.num_edges, self.num_hinges)):
             if idx < self.num_edges:
@@ -1245,7 +1259,10 @@ class XPBDCloth:
                 self.vel_ti[i] = v
             else:
                 self.pos_ti[i] = self.fixed_pos_ti[i]
-                self.vel_ti[i] = ti.Vector([0.0, 0.0, 0.0])
+                if ti.static(self.kinematic_pins):
+                    self.vel_ti[i] = self.fixed_vel_ti[i]
+                else:
+                    self.vel_ti[i] = ti.Vector([0.0, 0.0, 0.0])
 
     # ------------------------------------------------------------------
     # Interleaved Substep Loop
@@ -1273,6 +1290,7 @@ class XPBDCloth:
                 self.max_velocity,
                 inv_h,
                 1 if s > 0 else 0,
+                1. / (self.substeps - s),
                 wx,
                 wy,
                 wz,
@@ -1308,5 +1326,6 @@ class XPBDCloth:
             )
             self._project_payload(True)
 
+        self._finish_step()
         self._k_recover_and_pins(inv_h, self.max_velocity)
         self.time += float(dt)

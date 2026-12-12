@@ -384,6 +384,21 @@ class XPBDCanopy(Canopy):
                         return value
         return None
 
+    def reset_coupled_state(self, positions, scene_time):
+        self.positions[:] = positions
+        self.velocities.fill(0.)
+        self.pin_velocities.fill(0.)
+        self.time = scene_time
+        self._fixed_positions[:] = positions
+        init = positions.astype(np.float32)
+        self.pos_ti.from_numpy(init)
+        self.prev_ti.from_numpy(init)
+        self.vel_ti.fill(0.)
+        self.edge_lambda.fill(0.)
+        self.hinge_lambda.fill(0.)
+        self._gpu_dirty = False
+        self._interpolate_pins = False
+
     def set_kinematic_pins(self, indices, positions, velocities=None, *, interpolate=False):
         """Set pinned targets, optionally reaching them over the next cloth step."""
         indices = np.asarray(indices)
