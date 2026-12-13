@@ -30,6 +30,10 @@ def _arguments():
     parser.add_argument("--fps", type=float, default=60.,
                         help="Blender animation frame rate.")
     parser.add_argument("--frame-start", type=int, default=1)
+    parser.add_argument("--start-frame", type=int,
+                        help="Frame when the first archive starts (default: --frame-start).")
+    parser.add_argument("--step", type=int, default=0,
+                        help="Frames between successive archive start times.")
     parser.add_argument("--clear-scene", action="store_true",
                         help="Delete all existing scene objects before importing.")
     return parser.parse_args(argv)
@@ -118,11 +122,16 @@ def _link_to_collection(obj, collection):
             previous_collection.objects.unlink(obj)
 
 
-def _add_reposition_empty(collection, name):
+def _add_reposition_empty(collection, name, start_frame, timeline_start):
     empty = bpy.data.objects.new(f"{name}_Reposition", None)
     collection.objects.link(empty)
     empty.empty_display_type = "PLAIN_AXES"
     empty.empty_display_size = 1.0
+    if start_frame > timeline_start:
+        empty.scale = (0., 0., 0.)
+        empty.keyframe_insert(data_path="scale", frame=timeline_start, group="Visibility")
+    empty.scale = (1., 1., 1.)
+    empty.keyframe_insert(data_path="scale", frame=start_frame, group="Visibility")
     for obj in tuple(collection.objects):
         if obj is not empty and obj.parent is None:
             obj.parent = empty
@@ -283,7 +292,7 @@ def _animate_suspension_lines(data, name, fps, frame_start, collection):
     return lines
 
 
-def _set_linear_interpolation(obj):
+def _set_interpolation(obj, interpolation):
     animation = obj.animation_data
     if animation is None or animation.action is None:
         return
@@ -300,13 +309,16 @@ def _set_linear_interpolation(obj):
         )
     for curve in curves:
         for key in curve.keyframe_points:
-            key.interpolation = "LINEAR"
+            key.interpolation = interpolation
 
 
 def main():
     args = _arguments()
     if not math.isfinite(args.fps) or args.fps <= 0:
         raise ValueError("--fps must be finite and positive")
+    if args.step < 0:
+        raise ValueError("--step must be non-negative")
+    first_start_frame = args.frame_start if args.start_frame is None else args.start_frame
     input_path = args.input.expanduser().resolve()
     archives = sorted(input_path.glob("*.npz")) if input_path.is_dir() else [input_path]
     if not archives or any(not path.is_file() for path in archives):
@@ -320,7 +332,8 @@ def main():
     scene.render.fps_base = scene.render.fps / args.fps
     scene.frame_start = args.frame_start
     last_frame = args.frame_start
-    for archive_path in archives:
+    for archive_index, archive_path in enumerate(archives):
+        start_frame = first_start_frame + archive_index * args.step
         with np.load(archive_path, allow_pickle=False) as data:
             name = str(data["present_name"].item())
             collection = bpy.data.collections.new(f"{archive_path.stem}_Collection")
@@ -330,29 +343,35 @@ def main():
             canopy_color = colorsys.hsv_to_rgb(color_rng.random(), 0.7, 0.9)
             obj_path = _asset_path(data, archive_path, args.asset_root)
             root = _animate_present(
-                data, name, obj_path, archive_path, args.fps, args.frame_start, collection
+                data, name, obj_path, archive_path, args.fps, start_frame, collection
             )
             canopy = _animate_canopy(
-                data, name, args.fps, args.frame_start, collection, canopy_color
+                data, name, args.fps, start_frame, collection, canopy_color
             )
             suspension_lines = _animate_suspension_lines(
-                data, name, args.fps, args.frame_start, collection
+                data, name, args.fps, start_frame, collection
             )
-            _add_reposition_empty(collection, name)
-            _set_linear_interpolation(root)
+            reposition_empty = _add_reposition_empty(
+                collection, name, start_frame, args.frame_start
+            )
+            _set_interpolation(root, "LINEAR")
             if canopy is not None:
-                _set_linear_interpolation(canopy.data.shape_keys)
+                _set_interpolation(canopy.data.shape_keys, "LINEAR")
             if suspension_lines is not None:
-                _set_linear_interpolation(suspension_lines.data.shape_keys)
+                _set_interpolation(suspension_lines.data.shape_keys, "LINEAR")
+            _set_interpolation(reposition_empty, "CONSTANT")
             last_frame = max(
                 last_frame,
                 math.ceil(_frame_for_time(data["time"][-1], float(data["time"][0]),
-                                          args.fps, args.frame_start) - 1e-4),
+                                          args.fps, start_frame) - 1e-4),
             )
         print(f"Imported {name} from {archive_path}")
     scene.frame_end = last_frame
     scene.frame_set(args.frame_start)
-    print(f"Animation range: frames {scene.frame_start}-{scene.frame_end} at {args.fps:g} fps")
+    print(
+        f"Animation range: frames {scene.frame_start}-{scene.frame_end} at {args.fps:g} fps "
+        f"(first start {first_start_frame}, step {args.step})"
+    )
 
 
 if __name__ == "__main__":

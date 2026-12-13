@@ -143,7 +143,10 @@ to include the line attachment data required by the importer; older archives
 still import without suspension lines.
 If the project directory has moved, pass `--asset-root /path/to/project`; a
 single `.npz` can be imported with `--input path/to/Toucan.npz`. Use `--fps`
-to change the Blender frame rate.
+to change the Blender frame rate. Use `--start-frame` to delay the first
+present and `--step` to stagger subsequent archives in processing order; the
+reposition Empty keeps each present at zero scale until its start frame. For
+example, `--start-frame 20 --step 30` starts archives at frames 20, 50, 80, etc.
 
 ## Shared canopy experiments
 
