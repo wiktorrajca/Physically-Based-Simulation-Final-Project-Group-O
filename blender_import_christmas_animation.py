@@ -5,8 +5,10 @@ blender --python blender_import_christmas_animation.py -- --input christmas_simu
 """
 
 import argparse
+import colorsys
 import math
 from pathlib import Path
+import random
 import sys
 
 import bpy
@@ -108,11 +110,34 @@ def _frame_for_time(time, first_time, fps, frame_start):
     return frame_start + (float(time) - first_time) * fps
 
 
-def _animate_present(data, name, obj_path, archive_path, fps, frame_start):
+def _link_to_collection(obj, collection):
+    if collection not in obj.users_collection:
+        collection.objects.link(obj)
+    for previous_collection in tuple(obj.users_collection):
+        if previous_collection != collection:
+            previous_collection.objects.unlink(obj)
+
+
+def _add_reposition_empty(collection, name):
+    empty = bpy.data.objects.new(f"{name}_Reposition", None)
+    collection.objects.link(empty)
+    empty.empty_display_type = "PLAIN_AXES"
+    empty.empty_display_size = 1.0
+    for obj in tuple(collection.objects):
+        if obj is not empty and obj.parent is None:
+            obj.parent = empty
+            obj.matrix_parent_inverse = empty.matrix_world.inverted()
+    empty["controls_collection"] = collection.name
+    return empty
+
+
+def _animate_present(data, name, obj_path, archive_path, fps, frame_start, collection):
     imported = _import_obj(obj_path)
     _connect_imported_textures(imported, obj_path.parent)
+    for obj in imported:
+        _link_to_collection(obj, collection)
     root = bpy.data.objects.new(f"{name}_Animation", None)
-    bpy.context.scene.collection.objects.link(root)
+    collection.objects.link(root)
     for obj in imported:
         world_matrix = obj.matrix_world.copy()
         obj.parent = root
@@ -140,7 +165,7 @@ def _animate_present(data, name, obj_path, archive_path, fps, frame_start):
     return root
 
 
-def _animate_canopy(data, name, fps, frame_start):
+def _animate_canopy(data, name, fps, frame_start, collection, color):
     positions = data["canopy_positions"]
     triangles = data["canopy_triangles"]
     if len(positions) == 0 or len(triangles) == 0:
@@ -151,7 +176,7 @@ def _animate_canopy(data, name, fps, frame_start):
     mesh.from_pydata(first_vertices, [], faces)
     mesh.update()
     canopy = bpy.data.objects.new(f"{name}_Canopy", mesh)
-    bpy.context.scene.collection.objects.link(canopy)
+    collection.objects.link(canopy)
 
     canopy.shape_key_add(name="Basis")
     sample_keys = []
@@ -167,13 +192,95 @@ def _animate_canopy(data, name, fps, frame_start):
             key.keyframe_insert(data_path="value", frame=frame, group="Canopy")
 
     material = bpy.data.materials.new(f"{name}_CanopyMaterial")
-    material.diffuse_color = (0.78, 0.86, 0.96, 1.0)
+    rgba = (*color, 1.0)
+    material.diffuse_color = rgba
     material.use_nodes = True
-    material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (
-        0.78, 0.86, 0.96, 1.0
-    )
+    material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = rgba
     canopy.data.materials.append(material)
     return canopy
+
+
+def _suspension_tube_vertices(endpoint_pairs, radius, sides=6):
+    vertices = []
+    faces = []
+    for start, end in endpoint_pairs:
+        direction = end - start
+        if direction.length_squared < 1e-12:
+            direction = Vector((0., 0., 1.))
+        else:
+            direction.normalize()
+        reference = Vector((1., 0., 0.))
+        if abs(direction.dot(reference)) > 0.9:
+            reference = Vector((0., 0., 1.))
+        axis_x = direction.cross(reference).normalized()
+        axis_y = direction.cross(axis_x).normalized()
+        base = len(vertices)
+        for endpoint in (start, end):
+            for side in range(sides):
+                angle = 2. * math.pi * side / sides
+                offset = radius * (math.cos(angle) * axis_x + math.sin(angle) * axis_y)
+                vertices.append(tuple(endpoint + offset))
+        for side in range(sides):
+            next_side = (side + 1) % sides
+            faces.append((
+                base + side,
+                base + next_side,
+                base + sides + next_side,
+                base + sides + side,
+            ))
+    return vertices, faces
+
+
+def _animate_suspension_lines(data, name, fps, frame_start, collection):
+    if "suspension_edges" not in data.files:
+        return None
+
+    positions = data["canopy_positions"]
+    edges = data["suspension_edges"].astype(np.int64)
+    times = data["time"]
+    if (edges.ndim != 2 or edges.shape[1] != 2
+            or np.any(edges < 0) or np.any(edges >= positions.shape[1])
+            or len(positions) != len(times)):
+        raise ValueError(f"{name}: invalid suspension-line data in simulation archive")
+    if len(edges) == 0:
+        return None
+
+    sample_vertices = []
+    for canopy_sample in positions:
+        endpoints = [
+            (_sim_point(canopy_sample[start]), _sim_point(canopy_sample[end]))
+            for start, end in edges
+        ]
+        vertices, faces = _suspension_tube_vertices(endpoints, radius=0.012)
+        sample_vertices.append(vertices)
+
+    mesh = bpy.data.meshes.new(f"{name}_SuspensionLinesMesh")
+    mesh.from_pydata(sample_vertices[0], [], faces)
+    mesh.update()
+    lines = bpy.data.objects.new(f"{name}_SuspensionLines", mesh)
+    collection.objects.link(lines)
+
+    lines.shape_key_add(name="Basis")
+    sample_keys = []
+    for index, vertices in enumerate(sample_vertices[1:], start=1):
+        key = lines.shape_key_add(name=f"Sample_{index:04d}")
+        for vertex, position in zip(key.data, vertices):
+            vertex.co = position
+        sample_keys.append(key)
+    for sample_index, time in enumerate(times):
+        frame = _frame_for_time(time, float(times[0]), fps, frame_start)
+        for key_index, key in enumerate(sample_keys, start=1):
+            key.value = float(key_index == sample_index)
+            key.keyframe_insert(data_path="value", frame=frame, group="Suspension Lines")
+
+    material = bpy.data.materials.new(f"{name}_SuspensionLinesMaterial")
+    material.diffuse_color = (0.12, 0.10, 0.08, 1.0)
+    material.use_nodes = True
+    material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (
+        0.12, 0.10, 0.08, 1.0
+    )
+    lines.data.materials.append(material)
+    return lines
 
 
 def _set_linear_interpolation(obj):
@@ -216,14 +323,27 @@ def main():
     for archive_path in archives:
         with np.load(archive_path, allow_pickle=False) as data:
             name = str(data["present_name"].item())
+            collection = bpy.data.collections.new(f"{archive_path.stem}_Collection")
+            scene.collection.children.link(collection)
+            collection["simulation_data"] = str(archive_path.resolve())
+            color_rng = random.Random(str(archive_path.resolve()))
+            canopy_color = colorsys.hsv_to_rgb(color_rng.random(), 0.7, 0.9)
             obj_path = _asset_path(data, archive_path, args.asset_root)
             root = _animate_present(
-                data, name, obj_path, archive_path, args.fps, args.frame_start
+                data, name, obj_path, archive_path, args.fps, args.frame_start, collection
             )
-            canopy = _animate_canopy(data, name, args.fps, args.frame_start)
+            canopy = _animate_canopy(
+                data, name, args.fps, args.frame_start, collection, canopy_color
+            )
+            suspension_lines = _animate_suspension_lines(
+                data, name, args.fps, args.frame_start, collection
+            )
+            _add_reposition_empty(collection, name)
             _set_linear_interpolation(root)
             if canopy is not None:
                 _set_linear_interpolation(canopy.data.shape_keys)
+            if suspension_lines is not None:
+                _set_linear_interpolation(suspension_lines.data.shape_keys)
             last_frame = max(
                 last_frame,
                 math.ceil(_frame_for_time(data["time"][-1], float(data["time"][0]),

@@ -134,7 +134,13 @@ blender --python blender_import_christmas_animation.py -- \
   --input christmas_simulation_data --clear-scene
 ```
 
-The importer animates the textured OBJ payloads and deforming canopy meshes.
+The importer places each archive's textured OBJ payload, deforming canopy, and
+visual suspension lines in its own collection, and assigns each canopy a
+random color. Each collection's top-level objects are parented to a
+`*_Reposition` Empty; move that Empty to reposition the whole assembly.
+Re-export simulations with the current `run_christmas_scene.py`
+to include the line attachment data required by the importer; older archives
+still import without suspension lines.
 If the project directory has moved, pass `--asset-root /path/to/project`; a
 single `.npz` can be imported with `--input path/to/Toucan.npz`. Use `--fps`
 to change the Blender frame rate.

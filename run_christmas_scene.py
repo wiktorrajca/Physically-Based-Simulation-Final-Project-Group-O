@@ -96,6 +96,12 @@ def _save_simulation(path, sim, times, body_positions, body_velocities,
         body_triangles=sim.box_triangles.astype(np.int32),
         canopy_positions=np.asarray(canopy_positions, dtype=np.float32),
         canopy_triangles=sim.scene.triangles.astype(np.int32),
+        canopy_attachment_ids=sim.attachment_ids.astype(np.int32),
+        suspension_edges=(
+            sim.lines_np.astype(np.int32)
+            if sim.lines_np is not None
+            else np.empty((0, 2), dtype=np.int32)
+        ),
     )
 
 
