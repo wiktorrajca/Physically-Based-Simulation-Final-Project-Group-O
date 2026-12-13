@@ -111,6 +111,34 @@ real second instead of 60. Each step still advances 1/60 of a simulated
 second. The viewer reports the measured physics step rate.
 The headless benchmark reports physics throughput after kernel warm-up.
 
+## Christmas Collection present drops
+
+```sh
+python run_christmas_scene.py --height 60 --seconds 10
+python run_christmas_scene.py --present Toucan --height 30 --seconds 5
+```
+
+Each OBJ in `Christmas Collection/Sim/Presents` is simulated independently as a
+rigid-body payload beneath `Parachute_Canopy_01.obj`. Present start heights
+vary reproducibly by 5-10% around `--height`. The script saves one compressed
+`.npz` file per simulated present in `christmas_simulation_data/` by default;
+each file contains sampled canopy positions, payload states, and a relative
+reference to the source present OBJ. The mesh remains in its original OBJ, so
+Blender can load its UVs, MTL materials, and PNG textures instead of using the
+collision mesh saved in the archive.
+
+Import the files and create Blender animation keyframes (60 fps by default):
+
+```sh
+blender --python blender_import_christmas_animation.py -- \
+  --input christmas_simulation_data --clear-scene
+```
+
+The importer animates the textured OBJ payloads and deforming canopy meshes.
+If the project directory has moved, pass `--asset-root /path/to/project`; a
+single `.npz` can be imported with `--input path/to/Toucan.npz`. Use `--fps`
+to change the Blender frame rate.
+
 ## Shared canopy experiments
 
 Start the interactive 3D viewer from this directory:
